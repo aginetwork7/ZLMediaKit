@@ -462,8 +462,11 @@ namespace Mask {
 extern const std::string kEnable;
 // edge-mask 的 unix socket 路径 / unix socket path of edge-mask
 extern const std::string kSocketPath;
-// 打码流无人观看后的宽限期（秒），期间有新观看者则继续 / Grace period after the last viewer leaves (seconds)
-extern const std::string kGraceSec;
+// 打码流建好（DESCRIBE）后等待第一个观看者（PLAY）的最长时间（秒），超时回收。最后一个观看者离开时立即关闭，
+// 是否保留、保留多久由上游（拉流方）决定
+// Max time a masked stream waits for its first viewer (PLAY) after it is set up (DESCRIBE), then it is reclaimed.
+// It closes as soon as the last viewer leaves: whether and how long to keep it is up to the upstream puller
+extern const std::string kPlayWaitSec;
 // 等待 OPEN_ACK 的超时（毫秒）/ Timeout waiting for OPEN_ACK (ms)
 extern const std::string kOpenTimeoutMS;
 // 已送帧但没有任何输出的最长时间（毫秒），超过按失败关闭 / Max time without output while frames are sent (ms)

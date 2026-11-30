@@ -241,9 +241,9 @@ bool MaskSource::setup() {
         return false;
     }
     _muxer->registRtspWithoutData();
-    // DESCRIBE 后一直没有 PLAY 的打码流（如探测连接）也按宽限期回收
-    // A masked stream described but never played (e.g. a probe connection) is reclaimed after the grace period too
-    startGraceTimer();
+    // DESCRIBE 后一直没有 PLAY 的打码流（如探测连接）超时回收
+    // A masked stream described but never played (e.g. a probe connection) is reclaimed after a timeout
+    startPlayWaitTimer();
     InfoL << "mask: created " << _out_tuple.shortUrl() << " for " << _origin_url;
     return true;
 }
@@ -544,16 +544,16 @@ void MaskSource::checkStall() {
     }
 }
 
-void MaskSource::startGraceTimer() {
-    if (_grace_timer) {
-        _grace_timer->cancel();
+void MaskSource::startPlayWaitTimer() {
+    if (_play_wait_timer) {
+        _play_wait_timer->cancel();
     }
-    GET_CONFIG(int, grace_sec, Mask::kGraceSec);
+    GET_CONFIG(int, wait_sec, Mask::kPlayWaitSec);
     weak_ptr<MaskSource> weak_self = shared_from_this();
-    _grace_timer = _poller->doDelayTask(grace_sec * 1000, [weak_self]() {
+    _play_wait_timer = _poller->doDelayTask(wait_sec * 1000, [weak_self]() {
         auto strong_self = weak_self.lock();
         if (strong_self && strong_self->_muxer && strong_self->_muxer->totalReaderCount() == 0) {
-            strong_self->shutdown("no viewer");
+            strong_self->shutdown("never played");
         }
         return 0;
     });
@@ -573,9 +573,9 @@ void MaskSource::shutdown(const string &reason) {
         auto cb = w.second;
         w.first->async([cb]() { cb(false, "closed"); });
     }
-    if (_grace_timer) {
-        _grace_timer->cancel();
-        _grace_timer = nullptr;
+    if (_play_wait_timer) {
+        _play_wait_timer->cancel();
+        _play_wait_timer = nullptr;
     }
     if (_stall_timer) {
         _stall_timer->cancel();
@@ -756,10 +756,12 @@ void MaskSource::onReaderChanged(MediaSource &sender, int size) {
             return;
         }
         if (size == 0) {
-            strong_self->startGraceTimer();
-        } else if (strong_self->_grace_timer) {
-            strong_self->_grace_timer->cancel();
-            strong_self->_grace_timer = nullptr;
+            // 最后一个观看者离开：立即关闭，归还 edge-mask 的资源（保留策略在上游）
+            // The last viewer left: close now and give the edge-mask resources back (keeping is the upstream's call)
+            strong_self->shutdown("no viewer");
+        } else if (strong_self->_play_wait_timer) {
+            strong_self->_play_wait_timer->cancel();
+            strong_self->_play_wait_timer = nullptr;
         }
     });
 }

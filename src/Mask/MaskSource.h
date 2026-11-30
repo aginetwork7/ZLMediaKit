@@ -91,7 +91,7 @@ private:
     void setBackpressure(bool on);
     void syncRtpExtTime();
     void applySourcePause();
-    void startGraceTimer();
+    void startPlayWaitTimer();
     void shutdown(const std::string &reason);
     Json::Value buildOpenRequest() const;
 
@@ -143,7 +143,7 @@ private:
     bool _have_audio_dts = false;
     toolkit::Ticker _last_output;
     toolkit::Ticker _drop_log;
-    toolkit::EventPoller::DelayTask::Ptr _grace_timer;
+    toolkit::EventPoller::DelayTask::Ptr _play_wait_timer;
     toolkit::EventPoller::DelayTask::Ptr _stall_timer;
 };
 

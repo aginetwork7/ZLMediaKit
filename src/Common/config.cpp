@@ -286,7 +286,7 @@ namespace Mask {
 #define MASK_FIELD "mask."
 const string kEnable = MASK_FIELD "enable";
 const string kSocketPath = MASK_FIELD "socketPath";
-const string kGraceSec = MASK_FIELD "graceSec";
+const string kPlayWaitSec = MASK_FIELD "playWaitSec";
 const string kOpenTimeoutMS = MASK_FIELD "openTimeoutMS";
 const string kStallTimeoutMS = MASK_FIELD "stallTimeoutMS";
 const string kMaxPendingFrames = MASK_FIELD "maxPendingFrames";
@@ -294,7 +294,7 @@ const string kMaxPendingFrames = MASK_FIELD "maxPendingFrames";
 static onceToken token([]() {
     mINI::Instance()[kEnable] = 1;
     mINI::Instance()[kSocketPath] = "/opt/media/edge-mask/edge-mask.sock";
-    mINI::Instance()[kGraceSec] = 20;
+    mINI::Instance()[kPlayWaitSec] = 10;
     mINI::Instance()[kOpenTimeoutMS] = 5000;
     mINI::Instance()[kStallTimeoutMS] = 10000;
     mINI::Instance()[kMaxPendingFrames] = 60;

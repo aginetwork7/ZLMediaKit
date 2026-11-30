@@ -65,6 +65,36 @@ void waitRegistered(const MediaTuple &tuple, const EventPoller::Ptr &poller, int
     });
 }
 
+// 等源流的视频 track 就绪再建打码流：按需拉流（ext 代理等）在 SDP 解析完就注册，此时音频已就绪而视频还要等第一个
+// 关键帧带上参数集，直接建会报“没有视频”。源流根本没有视频 track 时不等
+// Wait for the source's video track before creating the masked stream: an on-demand pull (ext proxies etc.)
+// registers once its SDP is parsed, when audio is ready but video still waits for the parameter sets of the first
+// key frame, and creating right away fails with "no video". A source with no video track at all is not waited for
+bool hasVideo(const MediaSource::Ptr &src, bool ready) {
+    auto muxer = src ? src->getMuxer() : nullptr;
+    if (!muxer) {
+        return false;
+    }
+    for (auto &track : muxer->getTracks(ready)) {
+        if (track->getTrackType() == TrackVideo) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void waitSourceVideo(const weak_ptr<MediaSource> &weak_src, const EventPoller::Ptr &poller, int remain_ms, const function<void()> &done) {
+    auto src = weak_src.lock();
+    if (!src || hasVideo(src, true) || !hasVideo(src, false) || remain_ms <= 0) {
+        done();
+        return;
+    }
+    poller->doDelayTask(20, [weak_src, poller, remain_ms, done]() {
+        waitSourceVideo(weak_src, poller, remain_ms - 20, done);
+        return 0;
+    });
+}
+
 } // namespace
 
 MaskRequest MaskRequest::parse(const string &params) {
@@ -116,27 +146,35 @@ void MaskSource::findAsync(const MediaInfo &info, const MaskRequest &req, const 
         return;
     }
     src_poller->async([src, src_poller, out, req, replay, session_poller, reply]() {
-        auto mask = lookup(out.shortUrl());
-        if (mask && mask->_state == State::kClosed) {
-            // 正在关闭（打码流还没注销），这次请求失败，观看端重试即可 / Closing (not yet unregistered): fail this request, the client retries
-            reply(nullptr);
-            return;
-        }
-        if (!mask) {
-            mask = make_shared<MaskSource>(src, src_poller, out, req, replay);
-            if (!mask->setup()) {
+        auto create = [src, src_poller, out, req, replay, session_poller, reply]() {
+            auto mask = lookup(out.shortUrl());
+            if (mask && mask->_state == State::kClosed) {
+                // 正在关闭（打码流还没注销），这次请求失败，观看端重试即可 / Closing (not yet unregistered): fail this request, the client retries
                 reply(nullptr);
                 return;
             }
-            lock_guard<mutex> lck(s_mtx);
-            s_sources[out.shortUrl()] = mask;
+            if (!mask) {
+                mask = make_shared<MaskSource>(src, src_poller, out, req, replay);
+                if (!mask->setup()) {
+                    reply(nullptr);
+                    return;
+                }
+                lock_guard<mutex> lck(s_mtx);
+                s_sources[out.shortUrl()] = mask;
+            }
+            // 打码流在源流全部 track 就绪后才注册：回放源要读到关键帧才就绪，GOP 长（实测 30 秒）的摄像头会超过 3 秒，
+            // 所以按普通流的等待上限 general.maxStreamWaitMS 等
+            // The masked stream registers once the source's tracks are ready; a replay source needs a key frame first,
+            // which can take over 3 s with long-GOP cameras, so wait as long as for a normal stream (general.maxStreamWaitMS)
+            GET_CONFIG(int, wait_ms, General::kMaxStreamWaitTimeMS);
+            session_poller->async([out, session_poller, reply]() { waitRegistered(out, session_poller, wait_ms, reply); }, false);
+        };
+        if (lookup(out.shortUrl())) {
+            create();
+            return;
         }
-        // 打码流在源流全部 track 就绪后才注册：回放源要读到关键帧才就绪，GOP 长（实测 30 秒）的摄像头会超过 3 秒，
-        // 所以按普通流的等待上限 general.maxStreamWaitMS 等
-        // The masked stream registers once the source's tracks are ready; a replay source needs a key frame first,
-        // which can take over 3 s with long-GOP cameras, so wait as long as for a normal stream (general.maxStreamWaitMS)
         GET_CONFIG(int, wait_ms, General::kMaxStreamWaitTimeMS);
-        session_poller->async([out, session_poller, reply]() { waitRegistered(out, session_poller, wait_ms, reply); }, false);
+        waitSourceVideo(src, src_poller, wait_ms, create);
     });
 }
 

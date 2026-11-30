@@ -138,6 +138,7 @@ private:
     uint64_t _seek_target_ms = 0;
     float _granted_speed = 0;       // 引擎已接受、待生效的倍速 / speed accepted by the engine, not applied yet
     uint32_t _granted_epoch = 0;
+    bool _played = false;           // 有过观看者（PLAY）/ has had a viewer (PLAY)
     bool _b_frames = false;         // 源流含 B 帧（按 pts != dts 判断）/ source has B-frames (pts != dts)
     uint64_t _last_audio_dts = 0;
     bool _have_audio_dts = false;

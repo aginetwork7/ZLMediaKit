@@ -755,13 +755,19 @@ void MaskSource::onReaderChanged(MediaSource &sender, int size) {
         if (!strong_self || strong_self->_state == State::kClosed) {
             return;
         }
-        if (size == 0) {
-            // 最后一个观看者离开：立即关闭，归还 edge-mask 的资源（保留策略在上游）
-            // The last viewer left: close now and give the edge-mask resources back (keeping is the upstream's call)
+        if (size > 0) {
+            strong_self->_played = true;
+            if (strong_self->_play_wait_timer) {
+                strong_self->_play_wait_timer->cancel();
+                strong_self->_play_wait_timer = nullptr;
+            }
+        } else if (strong_self->_played) {
+            // 最后一个观看者离开：立即关闭，归还 edge-mask 的资源（保留策略在上游）。注册时（DESCRIBE 阶段）也会报
+            // 0 人，那时还没人播放过，交给 playWaitSec 回收，否则正在 DESCRIBE 的会话会拿到已关闭的流
+            // The last viewer left: close now and give the edge-mask resources back (keeping is the upstream's
+            // call). Registration (at DESCRIBE) reports 0 too, before anyone played: playWaitSec reclaims that
+            // case, or the session still in DESCRIBE would get a closed stream
             strong_self->shutdown("no viewer");
-        } else if (strong_self->_play_wait_timer) {
-            strong_self->_play_wait_timer->cancel();
-            strong_self->_play_wait_timer = nullptr;
         }
     });
 }

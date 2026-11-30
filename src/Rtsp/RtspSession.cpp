@@ -1154,8 +1154,11 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         _play_quota_is_replay = is_replay;
     }
 
-    // 打码流：PLAY 时才建立 edge-mask 会话（DESCRIBE 探测不占引擎资源）；引擎拒绝或不可用时回 503
-    // Masked stream: the edge-mask session starts at PLAY (a DESCRIBE probe costs nothing); 503 when refused
+    // 打码流：PLAY 时才建立 edge-mask 会话（DESCRIBE 探测不占引擎资源）。引擎资源占满（busy，如 K 路实时池用完）回
+    // 453 Not Enough Bandwidth，让上游区分“暂时没名额”和“没有打码版本”；其他拒绝或引擎不可用回 503
+    // Masked stream: the edge-mask session starts at PLAY (a DESCRIBE probe costs nothing). 453 Not Enough
+    // Bandwidth when the engine is busy (e.g. the live reserve's K streams are taken), so the puller can tell
+    // "no room now" from "no masked version"; 503 for any other refusal or when the engine is unavailable
     if (!_mask_acquired) {
         weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
         Parser parser_copy = parser;
@@ -1166,7 +1169,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             }
             if (!ok) {
                 WarnP(strong_self.get()) << "mask: play refused, edge-mask " << code;
-                strong_self->sendRtspResponse("503 Service Unavailable", {"Connection", "Close"});
+                strong_self->sendRtspResponse(code == "busy" ? "453 Not Enough Bandwidth" : "503 Service Unavailable", {"Connection", "Close"});
                 strong_self->shutdown(SockException(Err_shutdown, "mask session unavailable: " + code));
                 return;
             }

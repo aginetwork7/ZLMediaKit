@@ -73,6 +73,11 @@ ssize_t HttpSession::onRecvHeader(const char *header, size_t len) {
     _parser.parse(header, len);
     CHECK(_parser.url()[0] == '/');
     _origin = _parser["Origin"];
+    {
+        GET_CONFIG(string, forwarded_ip_header, Http::kForwardedIpHeader);
+        std::lock_guard<std::mutex> lck(_forwarded_ip_mtx);
+        _forwarded_ip = forwarded_ip_header.empty() ? "" : _parser[forwarded_ip_header.data()];
+    }
 
     urlDecode(_parser);
     auto &cmd = _parser.method();
@@ -835,9 +840,13 @@ bool HttpSession::emitHttpEvent(bool doInvoke) {
 }
 
 std::string HttpSession::get_peer_ip() {
-    GET_CONFIG(string, forwarded_ip_header, Http::kForwardedIpHeader);
-    if (!forwarded_ip_header.empty() && !_parser.getHeader()[forwarded_ip_header].empty()) {
-        return _parser.getHeader()[forwarded_ip_header];
+    // Other threads call this too, so it must not touch _parser: StrCaseMap::operator[] inserted the header into
+    // _parser while this session's thread cleared or re-parsed it, which corrupted the heap.
+    {
+        std::lock_guard<std::mutex> lck(_forwarded_ip_mtx);
+        if (!_forwarded_ip.empty()) {
+            return _forwarded_ip;
+        }
     }
     return Session::get_peer_ip();
 }

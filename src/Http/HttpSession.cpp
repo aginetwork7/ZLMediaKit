@@ -840,8 +840,8 @@ bool HttpSession::emitHttpEvent(bool doInvoke) {
 }
 
 std::string HttpSession::get_peer_ip() {
-    // Other threads call this too, so it must not touch _parser: StrCaseMap::operator[] inserted the header into
-    // _parser while this session's thread cleared or re-parsed it, which corrupted the heap.
+    // Other threads call this too, so it must not touch _parser: StrCaseMap::operator[] inserts missing keys, which
+    // would race with this session's thread clearing or re-parsing _parser and corrupt the heap.
     {
         std::lock_guard<std::mutex> lck(_forwarded_ip_mtx);
         if (!_forwarded_ip.empty()) {

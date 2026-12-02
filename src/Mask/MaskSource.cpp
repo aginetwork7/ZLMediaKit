@@ -18,6 +18,8 @@
 #include "Common/config.h"
 #include "Common/macros.h"
 #include "Extension/Factory.h"
+#include "Player/ExtPlaybackProxy.h"
+#include "Util/NoticeCenter.h"
 #include "Util/logger.h"
 
 using namespace std;
@@ -196,10 +198,16 @@ bool MaskSource::requestSpeed(const MediaSource &play_src, float speed, const Ev
     return true;
 }
 
+bool MaskSource::isPlayback(const MediaSource &play_src) {
+    auto mask = lookup(play_src.getMediaTuple().shortUrl());
+    return mask && (mask->_replay || mask->_ext_playback);
+}
+
 MaskSource::MaskSource(MediaSource::Ptr src, EventPoller::Ptr poller, MediaTuple out_tuple, MaskRequest req, bool replay)
     : _replay(replay), _req(req), _out_tuple(std::move(out_tuple)), _origin_url(src->getUrl()), _src(src), _poller(std::move(poller)) {}
 
 MaskSource::~MaskSource() {
+    NoticeCenter::Instance().delListener(this, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned);
     if (_client) {
         _client->close();
     }
@@ -227,6 +235,28 @@ bool MaskSource::setup() {
     option.modify_stamp = ProtocolOption::kModifyStampOff;
     option.paced_sender_ms = 0;
 
+    if (!_replay) {
+        if (auto ext = ExtPlaybackProxy::find(src->getMediaTuple().shortUrl())) {
+            _ext_playback = true;
+            // 第一个输出关键帧就是注册的起点 / The first output keyframe is the registered begin
+            _ext_anchor_ms = ext->beginMS();
+            _ext_anchor_pending = true;
+            weak_ptr<MaskSource> weak_self = shared_from_this();
+            auto src_key = src->getMediaTuple().shortUrl();
+            auto poller = _poller;
+            NoticeCenter::Instance().addListener(this, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned,
+                [weak_self, src_key, poller](const string &key, const uint64_t &position_ms) {
+                    if (key != src_key) {
+                        return;
+                    }
+                    poller->async([weak_self, position_ms]() {
+                        if (auto strong_self = weak_self.lock()) {
+                            strong_self->onExtPositioned(position_ms);
+                        }
+                    }, false);
+                });
+        }
+    }
     {
         lock_guard<mutex> lck(_muxer_mtx);
         // 回放打码流与回放源一样是点播（时长相同），RTP 时间戳沿用回放会话的 NPT，见 syncRtpExtTime()
@@ -461,6 +491,12 @@ void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
     }
     // 把同一时间戳的 SPS/PPS/切片合成一个访问单元 / Merge SPS/PPS/slices of one timestamp into an access unit
     _merger.inputFrame(frame, [this](uint64_t dts, uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
+        if (_await_ext_position) {
+            // 外接回放 seek 后、源确认新位置前的帧都属于旧位置（源的时间戳是连续的，不能按时间戳判断）
+            // After an external playback seek, frames before the source confirms the position belong to the old one
+            // (the source's stamps run on continuously, so stamps cannot tell)
+            return;
+        }
         if (_await_seek) {
             // seek 后在新位置的关键帧之前，丢掉旧位置还在路上的帧（时间戳是会话 npt，与 seek 目标同一时间轴）
             // After a seek, drop frames of the old position still in flight until a keyframe near the target
@@ -565,6 +601,16 @@ void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame) {
     // 引擎带回输入的 pts（微秒），换回毫秒；输出没有 B 帧，dts = pts
     // The engine echoes the input pts (microseconds); back to ms. The output has no B-frames, so dts = pts
     const uint64_t pts_ms = frame.pts_us > 0 ? static_cast<uint64_t>(frame.pts_us / 1000) : 0;
+    if (_ext_playback && _ext_anchor_pending && frame.keyFrame() && _ext_anchor_ms > pts_ms) {
+        // 外接回放的绝对时间 = 起点 + 时间戳：让这个关键帧落在源确认的位置上（拉流端据此显示和定位进度）
+        // External playback absolute time = base + stamp: put this keyframe at the position the source confirmed
+        // (the puller shows and positions playback with it)
+        _ext_anchor_pending = false;
+        lock_guard<mutex> lck(_muxer_mtx);
+        if (_muxer) {
+            _muxer->setRtpExtTimeBaseMS(_ext_anchor_ms - pts_ms);
+        }
+    }
     auto out = Factory::getFrameFromPtr(_codec, frame.data, frame.size, pts_ms, pts_ms);
     if (!out) {
         return;
@@ -619,6 +665,11 @@ void MaskSource::shutdown(const string &reason) {
         _stall_timer->cancel();
         _stall_timer = nullptr;
     }
+    if (_ext_seek_timer) {
+        _ext_seek_timer->cancel();
+        _ext_seek_timer = nullptr;
+    }
+    NoticeCenter::Instance().delListener(this, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned);
     if (_client) {
         _client->close();
         _client = nullptr;
@@ -647,6 +698,22 @@ void MaskSource::shutdown(const string &reason) {
     }, false);
 }
 
+void MaskSource::onExtPositioned(uint64_t position_ms) {
+    if (_state == State::kClosed) {
+        return;
+    }
+    // 新位置的帧从现在起到达；从关键帧开始送引擎（seek 时已关闸门），输出的第一个关键帧对齐到这个位置
+    // Frames of the new position arrive from now on; they reach the engine from a keyframe (the gates closed at the
+    // seek) and the first output keyframe is aligned to this position
+    _await_ext_position = false;
+    if (_ext_seek_timer) {
+        _ext_seek_timer->cancel();
+        _ext_seek_timer = nullptr;
+    }
+    _ext_anchor_ms = position_ms;
+    _ext_anchor_pending = true;
+}
+
 MediaOriginType MaskSource::getOriginType(MediaSource &sender) const {
     return MediaOriginType::unknown;
 }
@@ -661,6 +728,51 @@ string MaskSource::getOriginUrl(MediaSource &sender) const {
 // reads the timestamp right away); the mask session's own state changes run on _poller
 bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
     auto src = _src.lock();
+    if (_ext_playback && src) {
+        // 外接回放：切到新 epoch、关闸门、清空引擎，再让代理向源发 seek；源确认新位置前的帧全部丢掉（onExtPositioned）。
+        // 源拒绝时代理结束拉流，打码流随之关闭，拉流端会按目标位置重新注册
+        // External playback: new epoch, gates closed, engine flushed, then the proxy seeks the source; every frame
+        // before the source confirms the position is dropped (onExtPositioned). A refusal ends the pull and this
+        // masked stream with it; the puller registers again at the target
+        auto self = shared_from_this();
+        _poller->sync([self]() {
+            if (self->_state == State::kClosed) {
+                return;
+            }
+            ++self->_epoch;
+            self->_merger.clear();
+            self->_in_gate = true;
+            self->_out_gate = true;
+            self->_await_ext_position = true;
+            if (self->_state == State::kActive) {
+                self->_client->flush(self->_epoch);
+            }
+            // 源一直不确认时关闭，不让画面停在旧位置 / Close if the source never confirms, never staying at the old position
+            if (self->_ext_seek_timer) {
+                self->_ext_seek_timer->cancel();
+            }
+            GET_CONFIG(int, open_timeout_ms, Mask::kOpenTimeoutMS);
+            weak_ptr<MaskSource> weak_self = self;
+            self->_ext_seek_timer = self->_poller->doDelayTask(open_timeout_ms, [weak_self]() -> uint64_t {
+                auto strong_self = weak_self.lock();
+                if (strong_self && strong_self->_await_ext_position) {
+                    strong_self->shutdown("external playback seek not confirmed");
+                }
+                return 0;
+            });
+        });
+        if (!src->seekTo(stamp)) {
+            _poller->async([self]() {
+                self->_await_ext_position = false;
+                if (self->_ext_seek_timer) {
+                    self->_ext_seek_timer->cancel();
+                    self->_ext_seek_timer = nullptr;
+                }
+            });
+            return false;
+        }
+        return true;
+    }
     if (!_replay || !src) {
         return false;
     }
@@ -701,6 +813,13 @@ bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
 
 bool MaskSource::pause(MediaSource &sender, bool pause) {
     auto src = _src.lock();
+    if (_ext_playback && src) {
+        // 外接回放：暂停 / 恢复转给代理（恢复从暂停的位置继续，源确认后重新对齐绝对时间）
+        // External playback: pause / resume go to the proxy (resume continues from the paused position; the absolute
+        // time is aligned again once the source confirms)
+        _user_paused = pause;
+        return src->pause(pause);
+    }
     if (!_replay || !src) {
         return false;
     }
@@ -718,7 +837,7 @@ bool MaskSource::pause(MediaSource &sender, bool pause) {
 void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB cb) {
     // 直播打码流、引擎会话还没建立、倍速没变：不用问引擎，交给 speed() 处理
     // Live masked stream, engine session not up, or unchanged speed: nothing to ask, speed() handles it
-    if (!_replay || _state != State::kActive || speed == _speed) {
+    if (!(_replay || _ext_playback) || _state != State::kActive || speed == _speed) {
         _granted_speed = speed;
         _granted_epoch = _epoch;
         caller->async([cb]() { cb(true, ""); });
@@ -747,7 +866,7 @@ void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB c
 
 bool MaskSource::speed(MediaSource &sender, float speed) {
     auto src = _src.lock();
-    if (!_replay || !src || !src->speed(speed)) {
+    if (!(_replay || _ext_playback) || !src || !src->speed(speed)) {
         return false;
     }
     weak_ptr<MaskSource> weak_self = shared_from_this();

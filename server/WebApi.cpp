@@ -47,6 +47,7 @@
 #include "Http/HttpSession.h"
 #include "Http/HttpRequester.h"
 #include "Player/PlayerProxy.h"
+#include "Player/ExtPlaybackProxy.h"
 #include "Pusher/PusherProxy.h"
 #include "Rtp/RtpProcess.h"
 #include "Record/MP4Reader.h"
@@ -610,7 +611,15 @@ void addStreamProxy(const MediaTuple &tuple, const string &url, int retry_count,
     }
     // 添加拉流代理  [AUTO-TRANSLATED:aa516f44]
     // Add pull stream proxy
-    auto player = s_player_proxy.make(key, tuple, option, retry_count);
+    PlayerProxy::Ptr player;
+    if (ExtPlaybackProxy::requested(args)) {
+        // 外接回放（打码用）：可 seek / 暂停 / 倍速的拉流代理 / External playback (for masking): a proxy with seek / pause / speed
+        player = std::make_shared<ExtPlaybackProxy>(tuple, option, retry_count);
+        std::lock_guard<std::recursive_mutex> lck(s_player_proxy._mtx);
+        s_player_proxy._map.emplace(key, player);
+    } else {
+        player = s_player_proxy.make(key, tuple, option, retry_count);
+    }
 
     // 先透传拷贝参数  [AUTO-TRANSLATED:22b5605e]
     // First pass-through copy parameters

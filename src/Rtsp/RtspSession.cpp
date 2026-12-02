@@ -1192,7 +1192,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
     const bool use_gop = true;
     auto &strScale = parser["Scale"];
     auto &strSpeed = parser["Speed"];
-    auto &strRange = parser["Range"];
+    auto strRange = parser["Range"];
     StrCaseMap res_header;
     string speed_header_name;
     string speed_value;
@@ -1241,6 +1241,13 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         InfoP(this) << "rtsp set play speed via " << speed_header_name << ":" << speed;
     }
 
+    // 回放打码流（本机回放、外接回放）：只认 npt= 的 seek，seek 不成就如实回错，拉流端据此重新注册（方案文档 seek 章节）
+    // Masked playback (local replay, external playback): only npt= ranges seek, and a failed seek is answered as
+    // such so the puller can register again
+    const bool masked_playback = MaskSource::isPlayback(*play_src);
+    if (masked_playback && !strRange.empty() && strRange.find("npt=") == string::npos) {
+        strRange.clear();
+    }
     if (!strRange.empty()) {
         //这是seek操作
         auto strStart = findSubString(strRange.data(), "npt=", "-");
@@ -1249,6 +1256,11 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         }
         auto iStartTime = 1000 * (float) atof(strStart.data());
         auto seek_ok = play_src->seekTo((uint32_t) iStartTime);
+        if (masked_playback && !seek_ok) {
+            WarnP(this) << "mask: seek to " << iStartTime << "ms refused";
+            sendRtspResponse("457 Invalid Range");
+            return;
+        }
         auto actual_ms = play_src->getTimeStamp(TrackInvalid);
         _seek_probe_req_ms = (uint32_t)iStartTime;
         _seek_probe_actual_ms = actual_ms;

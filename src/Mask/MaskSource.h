@@ -72,6 +72,10 @@ public:
     // false (and never calls cb) when play_src is not a masked stream
     static bool requestSpeed(const MediaSource &play_src, float speed, const toolkit::EventPoller::Ptr &caller, SpeedCB cb);
 
+    // play_src 是不是回放打码流（本机回放或外接回放，可 seek），不是打码流或是直播打码流时为 false
+    // Whether play_src is a masked playback (local replay or external playback, seekable); false for live or unmasked
+    static bool isPlayback(const MediaSource &play_src);
+
     MaskSource(MediaSource::Ptr src, toolkit::EventPoller::Ptr poller, MediaTuple out_tuple, MaskRequest req, bool replay);
     ~MaskSource() override;
 
@@ -90,6 +94,8 @@ private:
     // Replay back-pressure: pause reading the replay while the engine send buffer is backed up (combined with user pause)
     void setBackpressure(bool on);
     void syncRtpExtTime();
+    // 外接回放：源确认了新位置 / External playback: the source confirmed a new position
+    void onExtPositioned(uint64_t position_ms);
     void applySourcePause();
     void startPlayWaitTimer();
     void shutdown(const std::string &reason);
@@ -108,6 +114,10 @@ private:
 
 private:
     bool _replay;
+    // 外接回放（ExtPlaybackProxy）：像直播一样处理帧，seek / 暂停 / 倍速转给代理，绝对时间按代理确认的位置对齐
+    // External playback (ExtPlaybackProxy): frames are handled like live, seek / pause / speed go to the proxy and the
+    // absolute time follows the positions it confirms
+    bool _ext_playback = false;
     MaskRequest _req;
     MediaTuple _out_tuple;
     std::string _origin_url;
@@ -136,6 +146,10 @@ private:
     bool _rtp_ext_synced = false;   // 打码流已用回放源的绝对时间起点 / masked muxer has the replay's absolute time base
     bool _await_seek = false;       // seek 后等新位置的关键帧 / after a seek, wait for a keyframe at the new position
     uint64_t _seek_target_ms = 0;
+    bool _await_ext_position = false;   // 外接回放 seek 后等源确认新位置 / external playback: wait for the source to confirm the seek
+    bool _ext_anchor_pending = false;   // 下一个输出关键帧按 _ext_anchor_ms 对齐绝对时间 / align the next output keyframe to _ext_anchor_ms
+    uint64_t _ext_anchor_ms = 0;
+    toolkit::EventPoller::DelayTask::Ptr _ext_seek_timer;
     float _granted_speed = 0;       // 引擎已接受、待生效的倍速 / speed accepted by the engine, not applied yet
     uint32_t _granted_epoch = 0;
     bool _played = false;           // 有过观看者（PLAY）/ has had a viewer (PLAY)

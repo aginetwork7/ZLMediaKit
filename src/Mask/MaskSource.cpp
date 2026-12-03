@@ -257,11 +257,23 @@ bool MaskSource::setup() {
                 });
         }
     }
+    float duration = 0;
+    if (_replay) {
+        duration = src_muxer->getDuration();
+    } else if (_ext_playback) {
+        auto ext = ExtPlaybackProxy::find(src->getMediaTuple().shortUrl());
+        if (ext && ext->endMS() > ext->originMS()) {
+            duration = (ext->endMS() - ext->originMS()) / 1000.0f;
+        }
+    }
     {
         lock_guard<mutex> lck(_muxer_mtx);
-        // 回放打码流与回放源一样是点播（时长相同），RTP 时间戳沿用回放会话的 NPT，见 syncRtpExtTime()
-        // A masked replay is VOD like its replay source (same duration); RTP stamps keep the replay session NPT
-        _muxer = make_shared<MultiMediaSourceMuxer>(_out_tuple, _replay ? src_muxer->getDuration() : 0.0, option);
+        // 回放打码流（本机回放、外接回放）都是点播：RTP 绝对时间 = 起点 + 帧时间戳（直播按墙钟算，不能用），
+        // 本机回放的时长、起点沿用回放会话（syncRtpExtTime），外接回放的时长是 origin 到 end，起点在输出关键帧上对齐
+        // Masked playbacks (local replay, external playback) are VOD: RTP absolute time = base + frame stamp (live
+        // ones run on the wall clock). A local replay takes duration and base from its session (syncRtpExtTime);
+        // an external playback lasts origin to end and its base is aligned on an output keyframe
+        _muxer = make_shared<MultiMediaSourceMuxer>(_out_tuple, duration, option);
     }
     syncRtpExtTime();
     // 视频经引擎晚到、音频直通，两者时间戳本来就在源流的同一时间轴上：RTCP SR 按时间戳换算，不再对齐音视频，
@@ -714,6 +726,17 @@ void MaskSource::onExtPositioned(uint64_t position_ms) {
     _ext_anchor_pending = true;
 }
 
+// seek 时丢掉输出流里旧位置的缓存（GOP）：观看者的读游标在 seek 后重建，否则会先收到旧位置的画面，
+// 再停在那里等新位置的第一个关键帧
+// Drop the output's cache (GOP) of the old position at a seek: the viewer's reader is re-attached after the
+// seek and would otherwise get the old position's frames first, then sit there until the new first keyframe
+void MaskSource::dropOutputCache() {
+    lock_guard<mutex> lck(_muxer_mtx);
+    if (_muxer) {
+        _muxer->resetPacedSender(0);
+    }
+}
+
 MediaOriginType MaskSource::getOriginType(MediaSource &sender) const {
     return MediaOriginType::unknown;
 }
@@ -729,6 +752,15 @@ string MaskSource::getOriginUrl(MediaSource &sender) const {
 bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
     auto src = _src.lock();
     if (_ext_playback && src) {
+        // 第一次 PLAY 从注册的位置开始：拉流端的第一次 PLAY 常带 npt=0（gortsplib 总是带），不是 seek
+        // The first PLAY starts where the playback was registered: a puller's first PLAY often carries npt=0
+        // (gortsplib always does), which is no seek
+        bool played = false;
+        auto self_check = shared_from_this();
+        _poller->sync([self_check, &played]() { played = self_check->_played; });
+        if (!played) {
+            return true;
+        }
         // 外接回放：切到新 epoch、关闸门、清空引擎，再让代理向源发 seek；源确认新位置前的帧全部丢掉（onExtPositioned）。
         // 源拒绝时代理结束拉流，打码流随之关闭，拉流端会按目标位置重新注册
         // External playback: new epoch, gates closed, engine flushed, then the proxy seeks the source; every frame
@@ -743,6 +775,7 @@ bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
             self->_merger.clear();
             self->_in_gate = true;
             self->_out_gate = true;
+            self->dropOutputCache();
             self->_await_ext_position = true;
             if (self->_state == State::kActive) {
                 self->_client->flush(self->_epoch);
@@ -789,6 +822,7 @@ bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
         self->_merger.clear();
         self->_in_gate = true;
         self->_out_gate = true;
+        self->dropOutputCache();
         self->_await_seek = true;
         self->_seek_target_ms = stamp;
         if (self->_state == State::kActive) {
@@ -919,12 +953,29 @@ void MaskSource::onReaderChanged(MediaSource &sender, int size) {
                 strong_self->_play_wait_timer = nullptr;
             }
         } else if (strong_self->_played) {
-            // 最后一个观看者离开：立即关闭，归还 edge-mask 的资源（保留策略在上游）。注册时（DESCRIBE 阶段）也会报
-            // 0 人，那时还没人播放过，交给 playWaitSec 回收，否则正在 DESCRIBE 的会话会拿到已关闭的流
-            // The last viewer left: close now and give the edge-mask resources back (keeping is the upstream's
-            // call). Registration (at DESCRIBE) reports 0 too, before anyone played: playWaitSec reclaims that
-            // case, or the session still in DESCRIBE would get a closed stream
-            strong_self->shutdown("no viewer");
+            // 最后一个观看者离开：关闭，归还 edge-mask 的资源（保留策略在上游）。注册时（DESCRIBE 阶段）也会报
+            // 0 人，那时还没人播放过，交给 playWaitSec 回收，否则正在 DESCRIBE 的会话会拿到已关闭的流。
+            // seek 时 RtspSession 会重建读游标，人数短暂为 0：稍后仍为 0 才关闭
+            // The last viewer left: close and give the edge-mask resources back (keeping is the upstream's call).
+            // Registration (at DESCRIBE) reports 0 too, before anyone played: playWaitSec reclaims that case, or
+            // the session still in DESCRIBE would get a closed stream. A seek makes RtspSession re-attach its
+            // reader, a moment at 0: close only if still 0 a little later
+            static constexpr int kReaderGoneMS = 500;
+            strong_self->_poller->doDelayTask(kReaderGoneMS, [weak_self]() -> uint64_t {
+                auto strong_self = weak_self.lock();
+                if (!strong_self || strong_self->_state == State::kClosed) {
+                    return 0;
+                }
+                int readers = 0;
+                {
+                    lock_guard<mutex> lck(strong_self->_muxer_mtx);
+                    readers = strong_self->_muxer ? strong_self->_muxer->totalReaderCount() : 0;
+                }
+                if (readers == 0) {
+                    strong_self->shutdown("no viewer");
+                }
+                return 0;
+            });
         }
     });
 }

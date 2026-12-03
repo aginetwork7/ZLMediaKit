@@ -96,6 +96,7 @@ private:
     void syncRtpExtTime();
     // 外接回放：源确认了新位置 / External playback: the source confirmed a new position
     void onExtPositioned(uint64_t position_ms);
+    void dropOutputCache();
     void applySourcePause();
     void startPlayWaitTimer();
     void shutdown(const std::string &reason);

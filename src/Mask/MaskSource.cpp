@@ -613,14 +613,20 @@ void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame) {
     // 引擎带回输入的 pts（微秒），换回毫秒；输出没有 B 帧，dts = pts
     // The engine echoes the input pts (microseconds); back to ms. The output has no B-frames, so dts = pts
     const uint64_t pts_ms = frame.pts_us > 0 ? static_cast<uint64_t>(frame.pts_us / 1000) : 0;
-    if (_ext_playback && _ext_anchor_pending && frame.keyFrame() && _ext_anchor_ms > pts_ms) {
+    if (_ext_playback && _ext_anchor_pending && frame.keyFrame()) {
         // 外接回放的绝对时间 = 起点 + 时间戳：让这个关键帧落在源确认的位置上（拉流端据此显示和定位进度）
         // External playback absolute time = base + stamp: put this keyframe at the position the source confirmed
         // (the puller shows and positions playback with it)
         _ext_anchor_pending = false;
-        lock_guard<mutex> lck(_muxer_mtx);
-        if (_muxer) {
-            _muxer->setRtpExtTimeBaseMS(_ext_anchor_ms - pts_ms);
+        if (_ext_anchor_ms > pts_ms) {
+            InfoL << "mask: external playback at " << _ext_anchor_ms << " on stamp " << pts_ms << ": " << _out_tuple.shortUrl();
+            lock_guard<mutex> lck(_muxer_mtx);
+            if (_muxer) {
+                _muxer->setRtpExtTimeBaseMS(_ext_anchor_ms - pts_ms);
+            }
+        } else {
+            WarnL << "mask: external playback stamp " << pts_ms << " is past its position " << _ext_anchor_ms
+                  << ", no absolute time: " << _out_tuple.shortUrl();
         }
     }
     auto out = Factory::getFrameFromPtr(_codec, frame.data, frame.size, pts_ms, pts_ms);

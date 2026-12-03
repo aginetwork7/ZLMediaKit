@@ -487,6 +487,7 @@ void RtspPlayer::sendPause(int type, uint32_t seekMS) {
         case type_seek:
             if (isExtPlayback()) {
                 // 首次 PLAY 从注册的起点开始，之后按请求的位置 / The first PLAY starts at the registered begin, later ones at the position asked
+                _ext_inflight = true;
                 _ext_pending_pos_ms = type == type_play ? _ext_pos_ms : seekMS;
                 sendRtspRequest("PLAY", _control_url, { "Range", extPlayRange(_ext_pending_pos_ms) });
                 break;
@@ -510,10 +511,10 @@ void RtspPlayer::pause(bool bPause) {
         // already plays, so another PLAY would pull the position back
         if (bPause) {
             _ext_paused = true;
-            sendPause(type_pause, 0);
+            extControl(type_pause, 0);
         } else if (_ext_paused) {
             _ext_paused = false;
-            sendPause(type_seek, getExtPositionMS());
+            extControl(type_seek, (uint32_t)-1);
         }
         return;
     }
@@ -531,7 +532,17 @@ void RtspPlayer::speed(float speed) {
 
 void RtspPlayer::seekToPosition(uint32_t pos_ms) {
     _ext_paused = false;
-    sendPause(type_seek, pos_ms);
+    extControl(type_seek, pos_ms);
+}
+
+// pos_ms 为 -1 表示发送时的当前位置（恢复）/ pos_ms -1 means the position when it is sent (resume)
+void RtspPlayer::extControl(int type, uint32_t pos_ms) {
+    if (_ext_inflight) {
+        _ext_next = [this, type, pos_ms]() { extControl(type, pos_ms); };
+        return;
+    }
+    _ext_inflight = true;
+    sendPause(type, pos_ms == (uint32_t)-1 ? getExtPositionMS() : pos_ms);
 }
 
 uint32_t RtspPlayer::getExtPositionMS() const {
@@ -564,6 +575,20 @@ string RtspPlayer::extPlayRange(uint32_t pos_ms) const {
 }
 
 void RtspPlayer::handleResPAUSE(const Parser &parser, int type) {
+    if (isExtPlayback()) {
+        // 回复到了，排队的下一个在这个回复处理完后发 / Answered: the queued next one goes after this answer is handled
+        _ext_inflight = false;
+        if (_ext_next) {
+            auto next = std::move(_ext_next);
+            _ext_next = nullptr;
+            weak_ptr<RtspPlayer> weak_self = static_pointer_cast<RtspPlayer>(shared_from_this());
+            getPoller()->async([weak_self, next]() {
+                if (weak_self.lock()) {
+                    next();
+                }
+            }, false);
+        }
+    }
     if (parser.status() != "200") {
         switch (type) {
             case type_pause: WarnL << "Pause failed:" << parser.status() << " " << parser.statusStr(); break;

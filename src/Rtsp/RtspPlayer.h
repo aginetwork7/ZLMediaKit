@@ -234,6 +234,14 @@ private:
     bool _ext_playing = false;
     bool _ext_paused = false;      // 拉流端暂停了 / paused by the puller
     toolkit::Ticker _ext_play_ticker;
+    // 外接回放的 PAUSE / PLAY 一次只发一个：上一个没回复时，后来的排队（只留最新的），回复后再发。
+    // ZLM 的 RTSP 客户端只认最后一个请求的回复，摄像机也可能乱序处理连发的 PAUSE 和 PLAY
+    // External playback sends one PAUSE / PLAY at a time: while one is unanswered the next waits (the latest
+    // only) and goes once it is answered. This client only matches the last request's answer, and a camera may
+    // process a PAUSE and PLAY sent back to back out of order
+    bool _ext_inflight = false;
+    std::function<void()> _ext_next;
+    void extControl(int type, uint32_t pos_ms);
 };
 
 } /* namespace mediakit */

@@ -477,11 +477,21 @@ void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
         }
         _have_audio_dts = true;
         _last_audio_dts = frame->dts();
+        if (_ext_playback) {
+            extShiftFirst(_ext_audio_shift, _ext_video_shift, frame->dts());
+            auto shifted = std::make_shared<FrameStamp>(frame);
+            shifted->setStamp(extShifted(_ext_audio_shift, frame->dts()), extShifted(_ext_audio_shift, frame->pts()));
+            _muxer->inputFrame(shifted);
+            return;
+        }
         _muxer->inputFrame(frame);
         return;
     }
     if (frame->getTrackType() != TrackVideo) {
         return;
+    }
+    if (_ext_playback) {
+        extShiftFirst(_ext_video_shift, _ext_audio_shift, frame->dts());
     }
     if (!_b_frames && frame->pts() != frame->dts()) {
         // 发现 B 帧：引擎按无 B 帧做了低延迟解码，继续送画面会出错。记下后关闭（会话已建立时），观看端重连后按 B 帧重新开
@@ -612,7 +622,10 @@ void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame) {
     }
     // 引擎带回输入的 pts（微秒），换回毫秒；输出没有 B 帧，dts = pts
     // The engine echoes the input pts (microseconds); back to ms. The output has no B-frames, so dts = pts
-    const uint64_t pts_ms = frame.pts_us > 0 ? static_cast<uint64_t>(frame.pts_us / 1000) : 0;
+    uint64_t pts_ms = frame.pts_us > 0 ? static_cast<uint64_t>(frame.pts_us / 1000) : 0;
+    if (_ext_playback) {
+        pts_ms = extShifted(_ext_video_shift, pts_ms);
+    }
     if (_ext_playback && _ext_anchor_pending && frame.keyFrame()) {
         // 外接回放的绝对时间 = 起点 + 时间戳：让这个关键帧落在源确认的位置上（拉流端据此显示和定位进度）
         // External playback absolute time = base + stamp: put this keyframe at the position the source confirmed
@@ -730,6 +743,22 @@ void MaskSource::onExtPositioned(uint64_t position_ms) {
     }
     _ext_anchor_ms = position_ms;
     _ext_anchor_pending = true;
+}
+
+void MaskSource::extShiftFirst(ExtShift &mine, const ExtShift &other, uint64_t stamp) {
+    if (mine.set) {
+        return;
+    }
+    static constexpr uint64_t kMarginMS = 10 * 1000;
+    static constexpr uint64_t kSameTimelineMS = 30 * 1000;
+    mine.set = true;
+    mine.first = stamp;
+    auto gap = stamp > other.first ? stamp - other.first : other.first - stamp;
+    if (other.set && gap < kSameTimelineMS) {
+        mine.shift = other.shift;
+    } else {
+        mine.shift = stamp > kMarginMS ? stamp - kMarginMS : 0;
+    }
 }
 
 // seek 时丢掉输出流里旧位置的缓存（GOP）：观看者的读游标在 seek 后重建，否则会先收到旧位置的画面，

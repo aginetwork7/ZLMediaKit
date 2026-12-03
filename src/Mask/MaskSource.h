@@ -151,6 +151,20 @@ private:
     bool _ext_anchor_pending = false;   // 下一个输出关键帧按 _ext_anchor_ms 对齐绝对时间 / align the next output keyframe to _ext_anchor_ms
     uint64_t _ext_anchor_ms = 0;
     toolkit::EventPoller::DelayTask::Ptr _ext_seek_timer;
+    // 外接回放输出的时间戳从各轨第一帧往前 10 秒起算：源的时间戳可能是任意值（有的按 RTCP SR 换成墙钟），
+    // 绝对时间的起点 = 位置 - 时间戳只能为正。音视频起点相近（同一时间轴）时共用一个偏移，保持同步
+    // External playback output stamps count from 10 s before each track's first frame: the source's stamps can be
+    // anything (some become wall clock through RTCP SR), and the absolute time base = position - stamp must stay
+    // positive. Tracks starting close together (one timeline) share one shift, keeping them in sync
+    struct ExtShift {
+        bool set = false;
+        uint64_t first = 0;
+        uint64_t shift = 0;
+    };
+    ExtShift _ext_video_shift;
+    ExtShift _ext_audio_shift;
+    void extShiftFirst(ExtShift &mine, const ExtShift &other, uint64_t stamp);
+    static uint64_t extShifted(const ExtShift &s, uint64_t stamp) { return stamp > s.shift ? stamp - s.shift : 0; }
     float _granted_speed = 0;       // 引擎已接受、待生效的倍速 / speed accepted by the engine, not applied yet
     uint32_t _granted_epoch = 0;
     bool _played = false;           // 有过观看者（PLAY）/ has had a viewer (PLAY)

@@ -12,6 +12,7 @@
 #define SRC_HTTP_HTTPSESSION_H_
 
 #include <functional>
+#include <mutex>
 #include "Network/Session.h"
 #include "Rtmp/FlvMuxer.h"
 #include "HttpRequestSplitter.h"
@@ -171,6 +172,11 @@ private:
     // http请求中的 Origin字段  [AUTO-TRANSLATED:7b8dd2c0]
     // Origin field in http request
     std::string _origin;
+    // The http.forwarded_ip_header value of the latest request, set on this session's thread when its header is
+    // parsed. get_peer_ip() also runs on other threads (getAllSession walks every session), so it reads this under
+    // the lock instead of touching _parser.
+    std::mutex _forwarded_ip_mtx;
+    std::string _forwarded_ip;
     Parser _parser;
     toolkit::Ticker _ticker;
     TSMediaSource::RingType::RingReader::Ptr _ts_reader;

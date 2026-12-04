@@ -470,8 +470,15 @@ void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
         return;
     }
     if (frame->getTrackType() == TrackAudio) {
-        // 音频不进引擎，直通；重新订阅时 GOP 缓存里的音频会再来一遍，按时间戳去重
+        if (_await_seek) {
+            // 回放 seek 后、新位置的关键帧之前到达的音频属于旧位置（回放从关键帧读起，新位置的第一帧是视频关键帧）
+            // After a replay seek, audio before the keyframe at the new position belongs to the old one (the replay
+            // reads from a keyframe, so the new position starts with a video keyframe)
+            return;
+        }
+        // 音频不进引擎，直通；重新订阅时 GOP 缓存里的音频会再来一遍，按时间戳去重（seek 时重新开始）
         // Audio bypasses the engine; re-attaching replays the GOP cache, so drop audio already passed through
+        // (restarted at a seek)
         if (_have_audio_dts && frame->dts() <= _last_audio_dts) {
             return;
         }
@@ -860,6 +867,9 @@ bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
         self->dropOutputCache();
         self->_await_seek = true;
         self->_seek_target_ms = stamp;
+        // 新位置的时间戳可能比已直通的音频小（向后 seek、PLAY 的 npt=0），音频去重从头开始
+        // Stamps at the new position can be below the audio already passed (backward seek, npt=0 at PLAY)
+        self->_have_audio_dts = false;
         if (self->_state == State::kActive) {
             self->_client->flush(self->_epoch);
         }
@@ -868,15 +878,18 @@ bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
     if (!ok) {
         return false;
     }
-    {
-        lock_guard<mutex> lck(_muxer_mtx);
-        if (_muxer) {
+    // 在 _poller 上改 muxer（引擎输出、音频直通也在 _poller 上写 muxer），同步执行：RtspSession 随后读取时间戳
+    // Change the muxer on _poller (engine output and audio pass-through write it there), synchronously: RtspSession
+    // reads the timestamp right after
+    _poller->sync([self, src, stamp]() {
+        lock_guard<mutex> lck(self->_muxer_mtx);
+        if (self->_muxer) {
             // 丢掉 seek 前已缓存的打码帧，时间轴对齐到回放会话的新位置
             // Drop masked frames cached before the seek and align to the replay's new position
-            _muxer->resetPacedSender(stamp);
-            _muxer->setTimeStamp(src->getTimeStamp(TrackInvalid));
+            self->_muxer->resetPacedSender(stamp);
+            self->_muxer->setTimeStamp(src->getTimeStamp(TrackInvalid));
         }
-    }
+    });
     return true;
 }
 

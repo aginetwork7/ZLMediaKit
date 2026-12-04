@@ -42,6 +42,15 @@ public:
     size_t getRecvSpeed() override;
     size_t getRecvTotalBytes() override;
 
+    // 外接回放（ExtPlaybackProxy，选项 ext_playback_*）：按“相对时间轴起点的毫秒数”定位，PLAY 的 Range 按源的要求发
+    // clock=（绝对时间）或 npt=（相对源地址里的起点）；暂停后恢复也从当前位置继续
+    // External playback (ExtPlaybackProxy, ext_playback_* options): positions are ms from the timeline origin; PLAY
+    // sends the Range the source takes (clock= absolute time, or npt= from the start in the source URL), and a
+    // resume after a pause continues from the current position
+    bool isExtPlayback() const { return _ext_begin_ms > 0; }
+    void seekToPosition(uint32_t pos_ms);
+    uint32_t getExtPositionMS() const;
+
 protected:
     // 派生类回调函数  [AUTO-TRANSLATED:61e20903]
     // Derived class callback function
@@ -212,6 +221,27 @@ private:
     std::vector<RtcpContext::Ptr> _rtcp_context;
     // 用户自定义rtsp头
     StrCaseMap _custom_header;
+
+    // 外接回放，见 seekToPosition / External playback, see seekToPosition
+    std::string extPlayRange(uint32_t pos_ms) const;
+    uint64_t _ext_origin_ms = 0;   // 时间轴起点 / timeline origin (Unix ms)
+    uint64_t _ext_begin_ms = 0;    // 源地址的起点（npt 的 0 点）/ start of the source URL (npt 0)
+    uint64_t _ext_end_ms = 0;
+    bool _ext_clock = true;        // Range 用 clock=，否则 npt= / clock= ranges, else npt=
+    uint32_t _ext_pos_ms = 0;      // 最近一次 PLAY 成功时的位置 / position of the last successful PLAY
+    uint32_t _ext_pending_pos_ms = 0;
+    float _ext_speed = 1.0f;
+    bool _ext_playing = false;
+    bool _ext_paused = false;      // 拉流端暂停了 / paused by the puller
+    toolkit::Ticker _ext_play_ticker;
+    // 外接回放的 PAUSE / PLAY 一次只发一个：上一个没回复时，后来的排队（只留最新的），回复后再发。
+    // ZLM 的 RTSP 客户端只认最后一个请求的回复，摄像机也可能乱序处理连发的 PAUSE 和 PLAY
+    // External playback sends one PAUSE / PLAY at a time: while one is unanswered the next waits (the latest
+    // only) and goes once it is answered. This client only matches the last request's answer, and a camera may
+    // process a PAUSE and PLAY sent back to back out of order
+    bool _ext_inflight = false;
+    std::function<void()> _ext_next;
+    void extControl(int type, uint32_t pos_ms);
 };
 
 } /* namespace mediakit */

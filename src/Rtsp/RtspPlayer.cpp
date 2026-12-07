@@ -103,6 +103,9 @@ void RtspPlayer::play(const string &strUrl) {
         _ext_speed = 1.0f;
         _ext_playing = false;
         _ext_paused = false;
+        _ext_inflight = false;
+        _ext_next = nullptr;
+        _ext_next_speed = 0;
     }
     DebugL << url._url << " " << (url._user.size() ? url._user : "null") << " " << (url._passwd.size() ? url._passwd : "null") << " " << _rtp_type;
 
@@ -494,7 +497,7 @@ void RtspPlayer::sendPause(int type, uint32_t seekMS) {
             }
             sendRtspRequest("PLAY", _control_url, { "Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << seekMS / 1000.0 << "-" });
             break;
-        case type_speed: speed(_speed); break;
+        case type_speed: sendSpeed(_speed); break;
         default:
             WarnL << "unknown type : " << type;
             _on_response = nullptr;
@@ -523,10 +526,32 @@ void RtspPlayer::pause(bool bPause) {
 
 void RtspPlayer::speed(float speed) {
     if (isExtPlayback() && speed > 0) {
-        _ext_pos_ms = getExtPositionMS();
-        _ext_play_ticker.resetTime();
-        _ext_speed = speed;
+        // 倍速的 PLAY 也排队：它和 seek / 暂停的 PLAY、PAUSE 一次只发一个，否则它的回复会被当成 seek 的确认
+        // The speed PLAY queues as well: one at a time with the PLAY / PAUSE of seeks and pauses, or its answer
+        // would be taken as the seek's confirmation
+        if (_ext_inflight) {
+            _ext_next_speed = speed;
+            return;
+        }
+        _ext_inflight = true;
+        _on_response = [this, speed](const Parser &parser) {
+            if (parser.status() == "200") {
+                // 源从现在起按新倍速走 / The source runs at the new speed from now on
+                _ext_pos_ms = getExtPositionMS();
+                _ext_play_ticker.resetTime();
+                _ext_speed = speed;
+            } else {
+                WarnL << "Speed failed:" << parser.status() << " " << parser.statusStr();
+            }
+            extSendNext();
+        };
+        sendRtspRequest("PLAY", _control_url, { "Scale", StrPrinter << speed });
+        return;
     }
+    sendSpeed(speed);
+}
+
+void RtspPlayer::sendSpeed(float speed) {
     sendRtspRequest("PLAY", _control_url, { "Scale", StrPrinter << speed });
 }
 
@@ -574,20 +599,35 @@ string RtspPlayer::extPlayRange(uint32_t pos_ms) const {
     return StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << npt_ms / 1000.0 << "-";
 }
 
+// 回复到了，排队的下一个在这个回复处理完后发；排队的倍速跟在后面 / Answered: the queued next one goes after this
+// answer is handled, a queued speed after it
+void RtspPlayer::extSendNext() {
+    _ext_inflight = false;
+    auto next = std::move(_ext_next);
+    _ext_next = nullptr;
+    auto next_speed = _ext_next_speed;
+    _ext_next_speed = 0;
+    if (!next && next_speed <= 0) {
+        return;
+    }
+    weak_ptr<RtspPlayer> weak_self = static_pointer_cast<RtspPlayer>(shared_from_this());
+    getPoller()->async([weak_self, next, next_speed]() {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
+        }
+        if (next) {
+            next();
+        }
+        if (next_speed > 0) {
+            strong_self->speed(next_speed);
+        }
+    }, false);
+}
+
 void RtspPlayer::handleResPAUSE(const Parser &parser, int type) {
     if (isExtPlayback()) {
-        // 回复到了，排队的下一个在这个回复处理完后发 / Answered: the queued next one goes after this answer is handled
-        _ext_inflight = false;
-        if (_ext_next) {
-            auto next = std::move(_ext_next);
-            _ext_next = nullptr;
-            weak_ptr<RtspPlayer> weak_self = static_pointer_cast<RtspPlayer>(shared_from_this());
-            getPoller()->async([weak_self, next]() {
-                if (weak_self.lock()) {
-                    next();
-                }
-            }, false);
-        }
+        extSendNext();
     }
     if (parser.status() != "200") {
         switch (type) {

@@ -116,8 +116,10 @@ void MediaSink::checkTrackIfReady() {
                 continue;
             }
             auto &pr = *it++;
-            // 音频的时间戳至少前进过一次才算就绪 / An audio track is ready only after its stamp has advanced once
-            auto stamp_ok = track->getTrackType() != TrackAudio || _audio_stamp[pr.first].advanced;
+            // 有视频时，音频的时间戳至少前进过一次才算就绪（时间戳不动的音频会被移除）；纯音频流没有别的 track，照常就绪
+            // With video, an audio track is ready only after its stamp has advanced once (frozen audio gets dropped);
+            // an audio-only stream has nothing else, so its audio gets ready as usual
+            auto stamp_ok = track->getTrackType() != TrackAudio || _audio_stamp[pr.first].advanced || !getTrack(TrackVideo, false);
             if (pr.second.second && track->ready() && stamp_ok) {
                 // Track由未就绪状态转换成就绪状态，我们就触发onTrackReady回调  [AUTO-TRANSLATED:f8975e53]
                 // When a Track transitions from an unready state to a ready state, we trigger the onTrackReady callback

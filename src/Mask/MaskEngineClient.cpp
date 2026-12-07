@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include "Network/sockutil.h"
 #include "Util/logger.h"
 
 using namespace std;
@@ -41,13 +42,16 @@ MaskEngineClient::~MaskEngineClient() {
 
 void MaskEngineClient::open(const string &socket_path, const Json::Value &request, int timeout_ms, OpenCB cb) {
     _on_open = std::move(cb);
-    // 本机 unix socket 的 connect 立即完成（或立即失败），直接用阻塞 connect
-    // connect() on a local unix socket completes (or fails) immediately, so a blocking connect is fine
+    // 非阻塞 connect：本机 unix socket 的 connect 立即完成或立即失败；edge-mask 卡住、监听队列满时返回 EAGAIN，
+    // 按引擎不可用处理，不会阻塞源流所在的线程
+    // Non-blocking connect: on a local unix socket it completes or fails right away; when edge-mask hangs and its
+    // listen queue is full it returns EAGAIN, taken as engine unavailable, never blocking the source's poller
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         fail("engine-unavailable", string("socket(): ") + strerror(errno));
         return;
     }
+    SockUtil::setNoBlocked(fd, true);
     struct sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     if (socket_path.size() >= sizeof(addr.sun_path)) {
@@ -233,6 +237,12 @@ void MaskEngineClient::flush(uint32_t epoch) {
 void MaskEngineClient::requestSpeed(float speed, uint32_t epoch, int timeout_ms, SpeedCB cb) {
     if (_closed) {
         return;
+    }
+    if (auto prev = std::move(_on_speed)) {
+        // 上一个 SPEED 还没回复就来了新的：上一个按失败回复，不让它的 PLAY 一直等
+        // A new SPEED before the previous one was answered: answer the previous as failed so its PLAY does not hang
+        _on_speed = nullptr;
+        prev(false, "superseded");
     }
     _on_speed = std::move(cb);
     Json::Value v;

@@ -241,7 +241,10 @@ private:
     // process a PAUSE and PLAY sent back to back out of order
     bool _ext_inflight = false;
     std::function<void()> _ext_next;
+    float _ext_next_speed = 0;     // 排队的倍速（0 表示没有）/ queued speed (0: none)
     void extControl(int type, uint32_t pos_ms);
+    void extSendNext();
+    void sendSpeed(float speed);
 };
 
 } /* namespace mediakit */

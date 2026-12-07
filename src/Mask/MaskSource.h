@@ -97,6 +97,7 @@ private:
     // 外接回放：源确认了新位置 / External playback: the source confirmed a new position
     void onExtPositioned(uint64_t position_ms);
     void dropOutputCache();
+    void switchEpoch();
     void applySourcePause();
     void startPlayWaitTimer();
     void shutdown(const std::string &reason);
@@ -147,6 +148,13 @@ private:
     bool _rtp_ext_synced = false;   // 打码流已用回放源的绝对时间起点 / masked muxer has the replay's absolute time base
     bool _await_seek = false;       // seek 后等新位置的关键帧 / after a seek, wait for a keyframe at the new position
     uint64_t _seek_target_ms = 0;
+    // seek 时最后收到的源视频时间戳（旧位置），用来认出还在路上的旧帧 / Last source video stamp at the seek (the old
+    // position), which tells the old frames still in flight
+    uint64_t _seek_from_ms = 0;
+    bool _have_seek_from = false;
+    toolkit::Ticker _seek_ticker;   // 从 seek 起计时 / since the seek
+    uint64_t _last_src_video_dts = 0;
+    bool _have_src_video_dts = false;
     bool _await_ext_position = false;   // 外接回放 seek 后等源确认新位置 / external playback: wait for the source to confirm the seek
     bool _ext_anchor_pending = false;   // 下一个输出关键帧按 _ext_anchor_ms 对齐绝对时间 / align the next output keyframe to _ext_anchor_ms
     uint64_t _ext_anchor_ms = 0;
@@ -167,7 +175,8 @@ private:
     static uint64_t extShifted(const ExtShift &s, uint64_t stamp) { return stamp > s.shift ? stamp - s.shift : 0; }
     float _granted_speed = 0;       // 引擎已接受、待生效的倍速 / speed accepted by the engine, not applied yet
     uint32_t _granted_epoch = 0;
-    bool _played = false;           // 有过观看者（PLAY）/ has had a viewer (PLAY)
+    // 有过观看者（PLAY）；_poller 上写，seekTo 在会话线程读 / has had a viewer (PLAY); written on _poller, read by seekTo
+    std::atomic<bool> _played { false };
     bool _b_frames = false;         // 源流含 B 帧（按 pts != dts 判断）/ source has B-frames (pts != dts)
     uint64_t _last_audio_dts = 0;
     bool _have_audio_dts = false;

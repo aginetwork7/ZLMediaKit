@@ -8,6 +8,8 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <sys/stat.h>
@@ -1013,6 +1015,15 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
             sendRtspResponse("461 Unsupported transport");
             return;
         }
+        // 打码流不支持组播：组播按请求地址的原始流发送，而且在 PLAY 的打码准入之前就开始发，会把原始画面发到整个网段
+        // Masked streams refuse multicast: multicast sends the raw stream of the requested url, and starts before the
+        // masking admission at PLAY, which would send raw pictures to the whole network segment
+        auto play_src = _play_src.lock();
+        if (rtpType == Rtsp::RTP_MULTICAST && play_src && MaskSource::isMaskedStream(*play_src)) {
+            WarnP(this) << "mask: multicast refused for masked stream " << play_src->getMediaTuple().shortUrl();
+            send_UnsupportedTransport();
+            throw SockException(Err_shutdown, "multicast refused for a masked stream");
+        }
         _rtp_type = rtpType;
     }
 
@@ -1154,38 +1165,50 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         _play_quota_is_replay = is_replay;
     }
 
+    if (_mask_play_pending) {
+        // 上一个 PLAY 还在等 edge-mask 回复 / The previous PLAY still awaits edge-mask's answer
+        sendRtspResponse("455 Method Not Valid in This State");
+        return;
+    }
+
     // 打码流：PLAY 时才建立 edge-mask 会话（DESCRIBE 探测不占引擎资源）。引擎资源占满（busy，如 K 路实时池用完）回
-    // 453 Not Enough Bandwidth，让上游区分“暂时没名额”和“没有打码版本”；其他拒绝或引擎不可用回 503
+    // 453 Not Enough Bandwidth，让上游区分“暂时没名额”和“没有打码版本”；其他拒绝、引擎不可用、打码流已关闭回 503
     // Masked stream: the edge-mask session starts at PLAY (a DESCRIBE probe costs nothing). 453 Not Enough
     // Bandwidth when the engine is busy (e.g. the live reserve's K streams are taken), so the puller can tell
-    // "no room now" from "no masked version"; 503 for any other refusal or when the engine is unavailable
-    if (!_mask_acquired) {
+    // "no room now" from "no masked version"; 503 for any other refusal, an unavailable engine or a closed masked stream
+    if (!_mask_checked) {
         weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
         Parser parser_copy = parser;
-        auto waiting = MaskSource::acquire(*play_src, getPoller(), [weak_self, parser_copy](bool ok, const string &code) {
+        const int cseq = _cseq;
+        auto acquire = MaskSource::acquire(*play_src, getPoller(), [weak_self, parser_copy, cseq](bool ok, const string &code) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 return;
             }
+            strong_self->_mask_play_pending = false;
             if (!ok) {
+                strong_self->_cseq = cseq;
                 WarnP(strong_self.get()) << "mask: play refused, edge-mask " << code;
-                strong_self->sendRtspResponse(code == "busy" ? "453 Not Enough Bandwidth" : "503 Service Unavailable", {"Connection", "Close"});
+                strong_self->sendRtspResponse(code == MaskProto::kReasonBusy ? "453 Not Enough Bandwidth" : "503 Service Unavailable", {"Connection", "Close"});
                 strong_self->shutdown(SockException(Err_shutdown, "mask session unavailable: " + code));
                 return;
             }
-            strong_self->_mask_acquired = true;
-            try {
-                strong_self->handleReq_Play(parser_copy);
-            } catch (SockException &ex) {
-                strong_self->shutdown(ex);
-            } catch (std::exception &ex) {
-                strong_self->shutdown(SockException(Err_shutdown, ex.what()));
-            }
+            strong_self->_mask_checked = true;
+            strong_self->resumeMaskedPlay(parser_copy, cseq);
         });
-        if (waiting) {
-            return;
+        switch (acquire) {
+            case MaskSource::Acquire::kPending:
+                _mask_play_pending = true;
+                return;
+            case MaskSource::Acquire::kUnavailable:
+                WarnP(this) << "mask: play refused, masked stream closed: " << play_src->getMediaTuple().shortUrl();
+                sendRtspResponse("503 Service Unavailable", {"Connection", "Close"});
+                shutdown(SockException(Err_shutdown, "masked stream closed"));
+                return;
+            case MaskSource::Acquire::kNotMasked:
+                _mask_checked = true;
+                break;
         }
-        _mask_acquired = true;
     }
 
     // seek 会重建 reader，必须始终从 GOP 缓存起播，否则会错过 seek 期间已写入的关键帧。
@@ -1206,47 +1229,73 @@ void RtspSession::handleReq_Play(const Parser &parser) {
     if (!speed_header_name.empty()) {
         //播放速度，兼容Scale与Speed两种头
         auto speed = atof(speed_value.data());
-        // 打码回放：改倍速前先问 edge-mask（按新倍速重新准入），资源不够时回 453 并保持原倍速，不断开会话
-        // Masked replay: ask edge-mask before changing speed (re-admission at the new speed); 453 and keep the old
-        // speed when refused, without dropping the session
-        if (_mask_speed_granted != (float)speed) {
+        if (MaskSource::isMaskedStream(*play_src) && (!std::isfinite(speed) || speed <= 0)) {
+            WarnP(this) << "mask: invalid play speed " << speed_value;
+            sendRtspResponse("400 Bad Request");
+            return;
+        }
+        // 打码回放：改倍速前先问 edge-mask（按新倍速重新准入）。资源不够回 453、其他原因回 503，都保持原倍速，不断开会话；
+        // edge-mask 接受后重入本函数，用掉这次接受的倍速（_mask_granted_speed）再真正改倍速
+        // Masked replay: ask edge-mask before changing speed (re-admission at the new speed). 453 when there is no room,
+        // 503 for other reasons, both keeping the old speed and the session; once accepted this function is re-entered
+        // and uses up the accepted speed (_mask_granted_speed) to really change speed
+        const bool granted = _mask_granted_speed == (float)speed;
+        _mask_granted_speed = kNoGrantedSpeed;
+        if (!granted) {
             weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
             Parser parser_copy = parser;
-            auto waiting = MaskSource::requestSpeed(*play_src, (float)speed, getPoller(), [weak_self, parser_copy, speed](bool ok, const string &reason) {
+            const int cseq = _cseq;
+            auto waiting = MaskSource::requestSpeed(*play_src, (float)speed, getPoller(), [weak_self, parser_copy, speed, cseq](bool ok, const string &reason) {
                 auto strong_self = weak_self.lock();
                 if (!strong_self) {
                     return;
                 }
+                strong_self->_mask_play_pending = false;
                 if (!ok) {
+                    strong_self->_cseq = cseq;
                     WarnP(strong_self.get()) << "mask: speed " << speed << " refused, edge-mask " << reason;
-                    strong_self->sendRtspResponse("453 Not Enough Bandwidth");
+                    auto busy = reason.compare(0, strlen(MaskProto::kReasonBusy), MaskProto::kReasonBusy) == 0;
+                    strong_self->sendRtspResponse(busy ? "453 Not Enough Bandwidth" : "503 Service Unavailable");
                     return;
                 }
-                strong_self->_mask_speed_granted = (float)speed;
-                try {
-                    strong_self->handleReq_Play(parser_copy);
-                } catch (SockException &ex) {
-                    strong_self->shutdown(ex);
-                } catch (std::exception &ex) {
-                    strong_self->shutdown(SockException(Err_shutdown, ex.what()));
-                }
+                strong_self->_mask_granted_speed = (float)speed;
+                strong_self->resumeMaskedPlay(parser_copy, cseq);
             });
             if (waiting) {
+                _mask_play_pending = true;
                 return;
             }
         }
-        _mask_speed_granted = -1;
-        play_src->speed(speed);
+        if (!play_src->speed(speed) && MaskSource::isPlayback(*play_src)) {
+            // 打码回放的源流没改成倍速：如实回错，保持原倍速。若 edge-mask 已按新倍速重建，打码流会自行关闭（两边对不上）
+            // The masked playback's source did not change speed: say so and keep the old speed. If edge-mask already
+            // rebuilt for the new speed, the masked stream closes itself (they would disagree)
+            WarnP(this) << "mask: source refused speed " << speed;
+            sendRtspResponse("503 Service Unavailable");
+            return;
+        }
         res_header.emplace(speed_header_name, speed_value);
         InfoP(this) << "rtsp set play speed via " << speed_header_name << ":" << speed;
     }
 
-    // 回放打码流（本机回放、外接回放）：只认 npt= 的 seek，seek 不成就如实回错，拉流端据此重新注册（方案文档 seek 章节）
-    // Masked playback (local replay, external playback): only npt= ranges seek, and a failed seek is answered as
-    // such so the puller can register again
+    // 回放打码流（本机回放、外接回放）：只有 npt= 的 Range 才 seek，其他格式（clock=、smpte=）按普通 PLAY 处理、不移动位置；
+    // seek 不成就回 457，拉流端据此重新注册
+    // Masked playback (local replay, external playback): only npt= ranges seek; other formats (clock=, smpte=) are
+    // handled as a plain PLAY that does not move; a failed seek is answered 457 so the puller can register again
     const bool masked_playback = MaskSource::isPlayback(*play_src);
     if (masked_playback && !strRange.empty() && strRange.find("npt=") == string::npos) {
         strRange.clear();
+    }
+    // 外接回放打码流的第一次 PLAY 从注册的位置开始：拉流端的第一次 PLAY 常带 npt=0（gortsplib 总是带），不是 seek。
+    // 按会话判断：同一路外接回放后来的拉流端第一次 PLAY 也不会把它拉回起点
+    // The first PLAY of a masked external playback starts where it was registered: a puller's first PLAY often
+    // carries npt=0 (gortsplib always does), which is not a seek. Judged per session, so a later puller's first PLAY
+    // on the same external playback never pulls it back to the start either
+    if (!_play_answered && !strRange.empty() && MaskSource::isExtPlayback(*play_src)) {
+        auto start = findSubString(strRange.data(), "npt=", "-");
+        if (start == "now" || atof(start.data()) == 0) {
+            strRange.clear();
+        }
     }
     if (!strRange.empty()) {
         //这是seek操作
@@ -1294,6 +1343,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
     //PLAY响应中的Range统一回写为实际播放起点，避免透传请求值导致协议语义不一致
     res_header["Range"] = StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << play_src->getTimeStamp(TrackInvalid) / 1000.0;
     sendRtspResponse("200 OK", res_header);
+    _play_answered = true;
 
     //设置播放track
     if (inited_tracks.size() == 1) {
@@ -1333,6 +1383,19 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             }
             strong_self->sendRtpPacket(pack);
         });
+    }
+}
+
+void RtspSession::resumeMaskedPlay(const Parser &parser, int cseq) {
+    // 等待期间可能来过别的请求（如保活），CSeq 已被改掉：回复用这个 PLAY 自己的 CSeq
+    // Other requests (keepalives etc.) may have come meanwhile and changed the CSeq: answer with this PLAY's own
+    _cseq = cseq;
+    try {
+        handleReq_Play(parser);
+    } catch (SockException &ex) {
+        shutdown(ex);
+    } catch (std::exception &ex) {
+        shutdown(SockException(Err_shutdown, ex.what()));
     }
 }
 

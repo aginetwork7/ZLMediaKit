@@ -243,6 +243,11 @@ extern const std::string kEnableVhost;
 // 如果不删除将会接着上一次的数据继续写(录制hls/mp4时会继续在前一个文件后面写)  [AUTO-TRANSLATED:21a5be7e]
 // If not deleted, it will continue to write from the previous data (when recording hls/mp4, it will continue to write after the previous file)
 extern const std::string kResetWhenRePlay;
+// 音频时间戳一直不前进（有的摄像头音频 RTP 时间戳恒定）时，有视频的流移除音频 track、不补静音音频；
+// 关闭后按原来的方式处理这类音频
+// Drop the audio track of a stream with video when its audio timestamp never advances (some cameras send a
+// constant audio RTP timestamp), with no mute audio added; when off such audio is handled as before
+extern const std::string kDropFrozenAudio;
 // 合并写缓存大小(单位毫秒)，合并写指服务器缓存一定的数据后才会一次性写入socket，这样能提高性能，但是会提高延时  [AUTO-TRANSLATED:6cc6fcf7]
 // Merge write cache size (unit milliseconds), merge write refers to the server caching a certain amount of data before writing to the socket at once, which can improve performance but increase latency
 // 开启后会同时关闭TCP_NODELAY并开启MSG_MORE  [AUTO-TRANSLATED:953b82cf]
@@ -462,16 +467,22 @@ namespace Mask {
 extern const std::string kEnable;
 // edge-mask 的 unix socket 路径 / unix socket path of edge-mask
 extern const std::string kSocketPath;
-// 打码流建好（DESCRIBE）后等待第一个观看者（PLAY）的最长时间（秒），超时回收。最后一个观看者离开时立即关闭，
-// 是否保留、保留多久由上游（拉流方）决定
+// 打码流建好（DESCRIBE）后等待第一个观看者（PLAY）的最长时间（秒），超时回收。最后一个观看者离开约 500 毫秒后关闭
+// （给 seek 重建读游标留的余量），是否保留、保留多久由上游（拉流方）决定
 // Max time a masked stream waits for its first viewer (PLAY) after it is set up (DESCRIBE), then it is reclaimed.
-// It closes as soon as the last viewer leaves: whether and how long to keep it is up to the upstream puller
+// It closes about 500 ms after the last viewer leaves (room for a seek to re-attach its reader): whether and how long
+// to keep it otherwise is up to the upstream puller
 extern const std::string kPlayWaitSec;
-// 等待 OPEN_ACK 的超时（毫秒）/ Timeout waiting for OPEN_ACK (ms)
+// 等待 edge-mask 回复（OPEN_ACK、SPEED_ACK）以及外接回放 seek 后源确认新位置的超时（毫秒），超时都按失败关闭
+// Timeout (ms) for edge-mask's answers (OPEN_ACK, SPEED_ACK) and for an external playback source to confirm a seek;
+// each one fails closed
 extern const std::string kOpenTimeoutMS;
 // 已送帧但没有任何输出的最长时间（毫秒），超过按失败关闭 / Max time without output while frames are sent (ms)
 extern const std::string kStallTimeoutMS;
-// 待发送帧上限，超过则丢到下一个关键帧 / Max frames queued to edge-mask before dropping to the next keyframe
+// 发往 edge-mask、还没写进 socket 的帧数上限（每帧一条消息）：直播超过后丢到下一个关键帧；本机回放不丢帧，
+// 超过后暂停读取，排空后继续
+// Max frames to edge-mask not yet written to the socket (one message per frame): live drops to the next keyframe
+// beyond it; a local replay never drops frames and pauses reading until the queue drains
 extern const std::string kMaxPendingFrames;
 } // namespace Mask
 

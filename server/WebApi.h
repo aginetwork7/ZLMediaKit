@@ -326,6 +326,16 @@ public:
         return server;
     }
 
+    // 同 make，但创建的是 Type 的子类 T / Same as make, but creates T, a subclass of Type
+    template<class T, class ..._Args>
+    Pointer makeAs(const std::string &key, _Args&& ...__args) {
+        Pointer server = std::make_shared<T>(std::forward<_Args>(__args)...);
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+        auto it = _map.emplace(key, server);
+        assert(it.second);
+        return server;
+    }
+
     template<class ..._Args>
     Pointer makeWithAction(const std::string &key, std::function<void(Pointer)> action, _Args&& ...__args) {
         // assert(!find(key));

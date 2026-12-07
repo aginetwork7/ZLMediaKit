@@ -17,12 +17,16 @@
 
 namespace mediakit {
 
-// media service <-> edge-mask 打码会话协议（以 edge-mask 仓库的 docs/socket_protocol.md 为准）：
-// 每条消息 = 8 字节头 + 负载，整数一律小端序。
+// media service <-> edge-mask 打码会话协议（与 edge-mask 仓库的 src/ipc/protocol.h 一致，两边的测试用同一组字节
+// 校验线上格式，见 tests/test_mask_fail_closed.cpp）：每条消息 = 8 字节头 + 负载，整数一律小端序。
 //   头：magic u16 = 0x4D45（"EM"）、version u8 = 1、type u8、length u32（负载字节数）
 //   控制消息的负载是 JSON；FRAME / OUT_FRAME 的负载是 epoch u32、flags u32（bit0 关键帧）、pts i64（微秒）+ 压缩帧
-// Session protocol between the media service and edge-mask (authoritative: edge-mask docs/socket_protocol.md).
-// Each message = 8-byte header + payload, little-endian integers.
+// Session protocol between the media service and edge-mask (matches src/ipc/protocol.h in the edge-mask repo; both
+// sides check the wire format against the same bytes, see tests/test_mask_fail_closed.cpp). Each message = 8-byte
+// header + payload, little-endian integers.
+//   Header: magic u16 = 0x4D45 ("EM"), version u8 = 1, type u8, length u32 (payload bytes)
+//   Control payloads are JSON; a FRAME / OUT_FRAME payload is epoch u32, flags u32 (bit0 keyframe), pts i64 (us)
+//   followed by the compressed frame
 namespace MaskProto {
 
 constexpr uint16_t kMagic = 0x4D45;
@@ -36,6 +40,7 @@ enum Type : uint8_t {
     kOpen = 0x01,      // -> 引擎：源流规格 + 打码参数 / -> engine: source spec + mask params
     kOpenAck = 0x02,   // <- 引擎：输出方案 / <- engine: output plan
     kBusy = 0x03,      // <- 引擎：拒绝（reason = busy / engine-unavailable / bad-request），随后断开
+                       // <- engine: refused (reason = busy / engine-unavailable / bad-request), then disconnects
     kError = 0x04,     // <- 引擎：会话出错，随后断开 / <- engine: session failed, then disconnects
     kFrame = 0x10,     // -> 引擎：一个压缩帧 / -> engine: one access unit
     kOutFrame = 0x11,  // <- 引擎：打码后的压缩帧，带回输入的 epoch 和 pts / <- engine: masked access unit
@@ -44,6 +49,10 @@ enum Type : uint8_t {
     kSpeedAck = 0x22,  // <- 引擎：{"ok":true,...} / {"ok":false,"reason","detail"}
     kClose = 0x30,     // -> 引擎：结束会话 / -> engine: end of session
 };
+
+// 引擎拒绝原因里表示“资源暂时不够、可重试”的那个（BUSY、SPEED_ACK 的 reason），RTSP 据此回 453
+// The refusal reason meaning "no room now, retry later" (BUSY and SPEED_ACK reason); RTSP answers it with 453
+constexpr const char kReasonBusy[] = "busy";
 
 struct Message {
     uint8_t type = 0;
@@ -54,6 +63,8 @@ struct FrameInfo {
     uint32_t epoch = 0;
     uint32_t flags = 0;
     int64_t pts_us = 0;
+    // 指向消息负载（不拥有），只在回调期间有效，需要保留时必须拷贝
+    // Borrowed from the message payload: valid only during the callback, copy it to keep it
     const char *data = nullptr;
     size_t size = 0;
     bool keyFrame() const { return (flags & kFlagKeyFrame) != 0; }
@@ -71,13 +82,18 @@ bool parseFrame(const Message &msg, FrameInfo &out);
 // on a malformed stream, after which the caller must drop the connection
 class Decoder {
 public:
-    using onMessage = std::function<void(const Message &msg)>;
-    explicit Decoder(onMessage cb) : _cb(std::move(cb)) {}
+    using MessageCB = std::function<void(const Message &msg)>;
+    explicit Decoder(MessageCB cb) : _cb(std::move(cb)) {}
     bool input(const char *data, size_t size);
+    // input 返回 false 时的具体原因 / Why input returned false
+    const std::string &lastError() const { return _error; }
 
 private:
+    bool fail(std::string error);
+
     std::string _buf;
-    onMessage _cb;
+    std::string _error;
+    MessageCB _cb;
 };
 
 } // namespace MaskProto

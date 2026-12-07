@@ -28,6 +28,11 @@ public:
     // out_session_stream carries the generated session stream id; every failure (invalid id, no
     // recordings, reader start failure) leaves it empty instead of throwing.
     static void create(const std::string &schema, const std::string &vhost, const std::string &stream_id, std::string &out_session_stream);
+    // 会话流 id = 录像流 id + "/sid_<随机串>"。去掉会话后缀，得到同一路录像在各次会话间不变的 id
+    // A session stream id is the recording stream id + "/sid_<random>". Strip the session suffix to get the id of the
+    // recording that stays the same across sessions
+    static std::string recordingStream(const std::string &session_stream);
+    static constexpr const char *kSessionSuffix = "/sid_";
 };
 
 // 根据 replay URL 参数创建独立回放会话

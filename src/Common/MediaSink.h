@@ -246,8 +246,11 @@ private:
      */
     void checkAudioStamp(const Frame::Ptr &frame);
     /**
-     * 就绪前音频时间戳一直不前进时移除音频 track，返回是否移除
-     * Remove the audio track when its timestamp never advanced before all tracks are ready; returns whether removed
+     * 就绪前音频时间戳一直不前进（且有视频 track）时丢弃音频 track：清掉它的就绪回调、未读帧和时间戳记录，
+     * 不再补静音音频，track 总数减一。返回 true 时调用方还要自己把它从 _track_map 里删掉
+     * Drop the audio track when its timestamp never advanced before all tracks are ready (only when a video track
+     * exists): clears its ready callback, unread frames and stamp state, disables the mute audio track and lowers the
+     * max track count. On true the caller must still erase it from _track_map itself
      */
     bool dropFrozenAudio(const Track::Ptr &track);
     /**
@@ -274,17 +277,17 @@ private:
     std::unordered_map<int, std::function<void()> > _track_ready_callback;
     std::unordered_map<int, std::pair<Track::Ptr, bool/*got frame*/> > _track_map;
 
-    // 音频时间戳检查：有的摄像头音频 RTP 时间戳恒为 0（RTCP SR 里 rtp_stamp 也是 0），
+    // 音频时间戳检查：有的摄像头音频 RTP 时间戳恒定（常见是恒为 0，RTCP SR 里 rtp_stamp 也是 0），
     // 这样的音频播放器放不出声音，录像里时间戳全是 0 还会拖住回放定位
-    // Audio stamp check: some cameras send audio RTP timestamps that are always 0 (rtp_stamp 0 in RTCP SR as well);
+    // Audio stamp check: some cameras send constant audio RTP timestamps (usually always 0, rtp_stamp 0 in RTCP SR too);
     // players cannot play such audio, and all-zero stamps in recordings break replay positioning
     struct AudioStamp {
         uint64_t last_dts = 0;
         size_t frames = 0;   // 收到的音频帧数 / audio frames received
         size_t stalled = 0;  // 时间戳连续未前进的帧数 / consecutive frames whose stamp did not advance
         bool advanced = false;
-        toolkit::Ticker first_frame;  // 从第一帧起计时 / since the first frame
-        toolkit::Ticker warn;         // 告警限频 / warning rate limit
+        toolkit::Ticker since_first_frame;  // 从第一帧起计时 / since the first frame
+        toolkit::Ticker since_last_warn;    // 告警限频 / warning rate limit
         bool warned = false;
     };
     std::unordered_map<int, AudioStamp> _audio_stamp;

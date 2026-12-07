@@ -13,10 +13,10 @@
 
 #include <string>
 #include "PlayerProxy.h"
+#include "Rtsp/RtspPlayer.h"
 
 namespace mediakit {
 
-class RtspPlayer;
 
 // 外接回放代理：拉一路外部设备的 RTSP 回放（打码用），并支持 seek / 暂停 / 倍速。addStreamProxy 带 ext_playback_begin 时创建：
 // - ext_playback_begin / ext_playback_end：开始播放的时刻、窗口终点（Unix 秒）
@@ -50,9 +50,9 @@ public:
 
     void play(const std::string &url) override;
 
-    uint64_t originMS() const { return _origin_ms; }
-    uint64_t beginMS() const { return _begin_ms; }
-    uint64_t endMS() const { return _end_ms; }
+    uint64_t originMS() const { return _window.origin_ms; }
+    uint64_t beginMS() const { return _window.begin_ms; }
+    uint64_t endMS() const { return _window.end_ms; }
 
 private:
     bool seekTo(MediaSource &sender, uint32_t stamp) override;
@@ -60,12 +60,17 @@ private:
     bool speed(MediaSource &sender, float speed) override;
 
     std::shared_ptr<RtspPlayer> rtspPlayer() const;
+    // 在代理的 poller 上把控制交给 RTSP 播放器（播放器重连时会被替换，只在这个线程上访问）。op 返回是否真的发出了控制；
+    // 一旦发出过控制，断开后就不再重拉：重拉会从注册的起点重新播，与拉流端的位置对不上，改为结束拉流
+    // Hand a control to the RTSP player on the proxy's poller (the player is replaced on reconnect and is only
+    // touched on that thread). op returns whether a control was really sent; once one has been, a disconnect no
+    // longer re-pulls: a re-pull would start over at the registered begin, away from the puller's position, so the
+    // pull ends instead
+    void forward(const char *what, std::function<bool(RtspPlayer &player)> op);
 
 private:
     std::string _key;
-    uint64_t _origin_ms = 0;
-    uint64_t _begin_ms = 0;
-    uint64_t _end_ms = 0;
+    ExtPlaybackWindow _window;
 };
 
 } // namespace mediakit

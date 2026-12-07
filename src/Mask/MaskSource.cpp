@@ -10,6 +10,7 @@
 
 #include "MaskSource.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -19,13 +20,18 @@
 #include "Common/macros.h"
 #include "Extension/Factory.h"
 #include "Player/ExtPlaybackProxy.h"
+#include "RtspReplay/RtspReplaySourceFactory.h"
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
+#include "Util/util.h"
 
 using namespace std;
 using namespace toolkit;
 
 namespace mediakit {
+
+constexpr int MaskRequest::kMaxFps;
+constexpr int MaskRequest::kMaxRes;
 
 namespace {
 
@@ -41,24 +47,22 @@ MaskSource::Ptr lookup(const string &key) {
 }
 
 // 已知含 B 帧的源流：会话中途发现 B 帧时记下，观看端重连后 OPEN 带 b_frames=true。
-// 本机回放每次重连都是新的回放会话（流名末尾 /sid_<随机串>），按去掉会话后缀的流名记，同一路录像才认得出来；
+// 本机回放每次重连都是新的回放会话，按录像流记（RtspReplaySourceFactory::recordingStream），同一路录像才认得出来；
 // 键是设备通道这一级，条目数不超过设备通道数
 // Sources known to carry B-frames: remembered when found mid-session, so the next OPEN after the viewer reconnects
-// says b_frames=true. A local replay is a new replay session at every reconnect (stream name ending in
-// /sid_<random>), so it is keyed without that suffix to recognize the same recording; keys are per device channel,
+// says b_frames=true. A local replay is a new replay session at every reconnect, so it is keyed by its recording
+// stream (RtspReplaySourceFactory::recordingStream) to recognize the same recording; keys are per device channel,
 // so the entries never outnumber the channels
 mutex s_bframe_mtx;
 unordered_map<string, bool> s_bframe_sources;
 
 string bframeKey(const MediaTuple &tuple, bool replay) {
-    auto key = tuple.shortUrl();
-    if (replay) {
-        auto pos = key.rfind("/sid_");
-        if (pos != string::npos) {
-            key.erase(pos);
-        }
+    if (!replay) {
+        return tuple.shortUrl();
     }
-    return key;
+    MediaTuple recording = tuple;
+    recording.stream = RtspReplaySourceFactory::recordingStream(tuple.stream);
+    return recording.shortUrl();
 }
 
 // mask 参数：空或明确的否定值（0/false/no/off）不打码，其他任何值都按打码处理，认不出的值不会退回原始流
@@ -76,28 +80,48 @@ bool maskEnabled(const string &v) {
     return true;
 }
 
-// 等打码流注册完成（muxer 在 addTrackCompleted 后注册 RTSP 源）/ Wait for the masked stream to be registered
-void waitRegistered(const MediaTuple &tuple, const EventPoller::Ptr &poller, int remain_ms, const MaskSource::FindCB &cb) {
-    if (auto src = MediaSource::find(RTSP_SCHEMA, tuple.vhost, tuple.app, tuple.stream, false)) {
-        cb(src);
+// 打码参数：空为 0（用 edge-mask 的默认值），否则必须是 [0, max] 内的整数 / Empty is 0 (edge-mask's default),
+// otherwise an integer in [0, max]
+bool parseBounded(const string &v, int max, int &out) {
+    out = 0;
+    if (v.empty()) {
+        return true;
+    }
+    char *end = nullptr;
+    auto n = strtol(v.data(), &end, 10);
+    if (end == v.data() || *end != '\0' || n < 0 || n > max) {
+        return false;
+    }
+    out = (int)n;
+    return true;
+}
+
+// 等待用的轮询：每 kPollStepMS 检查一次，超过 timeout_ms（按实际经过的时间算）就放弃。
+// 用轮询而不是事件：源流 track 就绪没有可从外部订阅的事件；打码流注册发生在 setup() 里（同一流程紧接着），
+// 一般一两次检查就结束，只有源流迟迟等不到关键帧时才会轮询到超时
+// Polling wait: check every kPollStepMS and give up after timeout_ms (by the time really elapsed).
+// Polling instead of events: a source's track readiness has no event to subscribe to from outside, and the masked
+// stream registers inside setup() right before, so it usually ends after a check or two; it only runs to the
+// timeout when the source never gets a keyframe
+constexpr int kPollStepMS = 20;
+
+void pollUntil(const EventPoller::Ptr &poller, const shared_ptr<Ticker> &since, int timeout_ms, const function<bool()> &ready,
+               const function<void(bool ready)> &done) {
+    if (ready()) {
+        done(true);
         return;
     }
-    if (remain_ms <= 0) {
-        WarnL << "mask: masked stream not registered in time: " << tuple.shortUrl();
-        cb(nullptr);
+    if (since->elapsedTime() >= (uint64_t)timeout_ms) {
+        done(false);
         return;
     }
-    poller->doDelayTask(20, [tuple, poller, remain_ms, cb]() {
-        waitRegistered(tuple, poller, remain_ms - 20, cb);
+    poller->doDelayTask(kPollStepMS, [poller, since, timeout_ms, ready, done]() {
+        pollUntil(poller, since, timeout_ms, ready, done);
         return 0;
     });
 }
 
-// 等源流的视频 track 就绪再建打码流：按需拉流（ext 代理等）在 SDP 解析完就注册，此时音频已就绪而视频还要等第一个
-// 关键帧带上参数集，直接建会报“没有视频”。源流根本没有视频 track 时不等
-// Wait for the source's video track before creating the masked stream: an on-demand pull (ext proxies etc.)
-// registers once its SDP is parsed, when audio is ready but video still waits for the parameter sets of the first
-// key frame, and creating right away fails with "no video". A source with no video track at all is not waited for
+// 源流有没有视频 track：ready 为 true 时只看已就绪的 / Whether the source has a video track; only ready ones when ready is true
 bool hasVideo(const MediaSource::Ptr &src, bool ready) {
     auto muxer = src ? src->getMuxer() : nullptr;
     if (!muxer) {
@@ -111,16 +135,15 @@ bool hasVideo(const MediaSource::Ptr &src, bool ready) {
     return false;
 }
 
-void waitSourceVideo(const weak_ptr<MediaSource> &weak_src, const EventPoller::Ptr &poller, int remain_ms, const function<void()> &done) {
-    auto src = weak_src.lock();
-    if (!src || hasVideo(src, true) || !hasVideo(src, false) || remain_ms <= 0) {
-        done();
-        return;
+// 流名末尾是不是打码参数后缀（mask_f<fps>_s<speed_fps>_r<res>）/ Whether the stream name ends in a mask tag
+bool isMaskTag(const string &stream) {
+    auto pos = stream.rfind('/');
+    if (pos == string::npos) {
+        return false;
     }
-    poller->doDelayTask(20, [weak_src, poller, remain_ms, done]() {
-        waitSourceVideo(weak_src, poller, remain_ms - 20, done);
-        return 0;
-    });
+    int fps = 0, speed_fps = 0, res = 0;
+    char tail = 0;
+    return sscanf(stream.data() + pos + 1, "mask_f%d_s%d_r%d%c", &fps, &speed_fps, &res, &tail) == 3;
 }
 
 } // namespace
@@ -132,10 +155,29 @@ MaskRequest MaskRequest::parse(const string &params) {
     }
     auto args = Parser::parseArgs(params);
     req.enabled = maskEnabled(args["mask"]);
-    req.fps = atoi(args["fps"].data());
-    req.speed_fps = atoi(args["speed_fps"].data());
-    req.res = atoi(args["res"].data());
+    req.valid = parseBounded(args["fps"], kMaxFps, req.fps) && parseBounded(args["speed_fps"], kMaxFps, req.speed_fps)
+        && parseBounded(args["res"], kMaxRes, req.res);
     return req;
+}
+
+string MaskRequest::stripParams(const string &params) {
+    string out;
+    for (auto &item : split(params, "&")) {
+        // 键名的比较与 Parser::parseArgs 一致：去掉空白、不区分大小写 / Keys compare as in Parser::parseArgs: trimmed, case-insensitive
+        auto key = trim(item.substr(0, item.find('=')));
+        bool drop = item.empty();
+        for (auto mask_key : { "mask", "fps", "speed_fps", "res" }) {
+            drop = drop || strcasecmp(key.data(), mask_key) == 0;
+        }
+        if (drop) {
+            continue;
+        }
+        if (!out.empty()) {
+            out += "&";
+        }
+        out += item;
+    }
+    return out;
 }
 
 string MaskRequest::tag() const {
@@ -183,7 +225,14 @@ void MaskSource::findAsync(const MediaInfo &info, const MaskRequest &req, const 
             }
             if (!mask) {
                 mask = make_shared<MaskSource>(src, src_poller, out, req, replay);
-                if (!mask->setup()) {
+                bool ok = false;
+                try {
+                    ok = mask->setup();
+                } catch (std::exception &ex) {
+                    // 例如同名的流已经存在（打码流的名字被别的流占了）/ E.g. a stream already holds the masked stream's name
+                    WarnL << "mask: create " << out.shortUrl() << " failed: " << ex.what();
+                }
+                if (!ok) {
                     reply(nullptr);
                     return;
                 }
@@ -191,28 +240,66 @@ void MaskSource::findAsync(const MediaInfo &info, const MaskRequest &req, const 
                 s_sources[out.shortUrl()] = mask;
             }
             // 打码流在源流全部 track 就绪后才注册：回放源要读到关键帧才就绪，GOP 长（实测 30 秒）的摄像头会超过 3 秒，
-            // 所以按普通流的等待上限 general.maxStreamWaitMS 等
+            // 所以按普通流的等待上限 general.maxStreamWaitMS 等。只认这个 MaskSource 自己生成的流，同名的其他流一律不给
             // The masked stream registers once the source's tracks are ready; a replay source needs a key frame first,
-            // which can take over 3 s with long-GOP cameras, so wait as long as for a normal stream (general.maxStreamWaitMS)
+            // which can take over 3 s with long-GOP cameras, so wait as long as for a normal stream
+            // (general.maxStreamWaitMS). Only the stream this MaskSource made is accepted, never another one by the same name
             GET_CONFIG(int, wait_ms, General::kMaxStreamWaitTimeMS);
-            session_poller->async([out, session_poller, reply]() { waitRegistered(out, session_poller, wait_ms, reply); }, false);
+            weak_ptr<MaskSource> weak_mask = mask;
+            session_poller->async([out, session_poller, reply, weak_mask]() {
+                auto found = make_shared<MediaSource::Ptr>();
+                pollUntil(session_poller, make_shared<Ticker>(), wait_ms, [out, found]() {
+                    *found = MediaSource::find(RTSP_SCHEMA, out.vhost, out.app, out.stream, false);
+                    return *found != nullptr;
+                }, [out, found, reply, weak_mask](bool ready) {
+                    auto mask = weak_mask.lock();
+                    if (!ready || !mask) {
+                        WarnL << "mask: masked stream not registered in time: " << out.shortUrl();
+                        reply(nullptr);
+                        return;
+                    }
+                    if (!mask->ownsOutput(**found)) {
+                        WarnL << "mask: " << out.shortUrl() << " is not the masked stream, refused";
+                        reply(nullptr);
+                        return;
+                    }
+                    reply(*found);
+                });
+            }, false);
         };
         if (lookup(out.shortUrl())) {
             create();
             return;
         }
+        // 等源流的视频 track 就绪再建打码流：按需拉流（ext 代理等）在 SDP 解析完就注册，此时音频已就绪而视频还要等第一个
+        // 关键帧带上参数集，直接建会报“没有视频”。源流根本没有视频 track 时不等
+        // Wait for the source's video track before creating the masked stream: an on-demand pull (ext proxies etc.)
+        // registers once its SDP is parsed, when audio is ready but video still waits for the parameter sets of the
+        // first key frame, and creating right away fails with "no video". A source with no video track at all is not
+        // waited for
         GET_CONFIG(int, wait_ms, General::kMaxStreamWaitTimeMS);
-        waitSourceVideo(src, src_poller, wait_ms, create);
+        weak_ptr<MediaSource> weak_src = src;
+        pollUntil(src_poller, make_shared<Ticker>(), wait_ms, [weak_src]() {
+            auto src = weak_src.lock();
+            if (!src) {
+                return true;
+            }
+            const bool video_ready = hasVideo(src, /*ready=*/true);
+            const bool has_video_track = hasVideo(src, /*ready=*/false);
+            return video_ready || !has_video_track;
+        }, [create](bool) { create(); });
     });
 }
 
-bool MaskSource::acquire(const MediaSource &play_src, const EventPoller::Ptr &caller, AcquireCB cb) {
+MaskSource::Acquire MaskSource::acquire(const MediaSource &play_src, const EventPoller::Ptr &caller, AcquireCB cb) {
     auto mask = lookup(play_src.getMediaTuple().shortUrl());
-    if (!mask) {
-        return false;
+    if (!mask || !mask->ownsOutput(play_src)) {
+        // 不在注册表里：流名是打码流的样子就是已经关闭（或被别的流冒名），否则不是打码流
+        // Not registered: a masked-looking name means it is closed (or another stream took the name), otherwise unmasked
+        return isMaskedStream(play_src) || mask ? Acquire::kUnavailable : Acquire::kNotMasked;
     }
     mask->_poller->async([mask, caller, cb]() { mask->activate(caller, cb); });
-    return true;
+    return Acquire::kPending;
 }
 
 bool MaskSource::requestSpeed(const MediaSource &play_src, float speed, const EventPoller::Ptr &caller, SpeedCB cb) {
@@ -224,9 +311,18 @@ bool MaskSource::requestSpeed(const MediaSource &play_src, float speed, const Ev
     return true;
 }
 
+bool MaskSource::isMaskedStream(const MediaSource &play_src) {
+    return isMaskTag(play_src.getMediaTuple().stream);
+}
+
 bool MaskSource::isPlayback(const MediaSource &play_src) {
     auto mask = lookup(play_src.getMediaTuple().shortUrl());
     return mask && (mask->_replay || mask->_ext_playback);
+}
+
+bool MaskSource::isExtPlayback(const MediaSource &play_src) {
+    auto mask = lookup(play_src.getMediaTuple().shortUrl());
+    return mask && mask->_ext_playback;
 }
 
 MaskSource::MaskSource(MediaSource::Ptr src, EventPoller::Ptr poller, MediaTuple out_tuple, MaskRequest req, bool replay)
@@ -239,6 +335,12 @@ MaskSource::~MaskSource() {
     }
 }
 
+bool MaskSource::ownsOutput(const MediaSource &out) const {
+    auto out_muxer = out.getMuxer();
+    lock_guard<mutex> lck(_muxer_mtx);
+    return _muxer && out_muxer == _muxer;
+}
+
 bool MaskSource::setup() {
     auto src = _src.lock();
     auto src_muxer = src ? src->getMuxer() : nullptr;
@@ -246,6 +348,68 @@ bool MaskSource::setup() {
         WarnL << "mask: source has no muxer: " << _origin_url;
         return false;
     }
+    if (!_replay) {
+        setupExtPlayback(src);
+    }
+    if (!setupOutput(src, src_muxer)) {
+        return false;
+    }
+    {
+        lock_guard<mutex> lck(s_bframe_mtx);
+        _b_frames = s_bframe_sources.count(bframeKey(src->getMediaTuple(), _replay)) > 0;
+    }
+    // 打码流在 DESCRIBE 时就要能找到，而画面要到 PLAY 建立引擎会话后才有：先送视频的 SPS/PPS（不含画面）让视频
+    // track 就绪，音频直通（音频不打码）；纯视频源直接注册
+    // The masked stream must be findable at DESCRIBE while its video only starts after PLAY: feed the video
+    // SPS/PPS (no picture) so the video track gets ready and pass audio through (audio is not masked);
+    // a video-only source is registered right away
+    if (auto video = dynamic_pointer_cast<VideoTrack>(_video_track)) {
+        for (auto &frame : video->getConfigFrames()) {
+            _muxer->inputFrame(frame);
+        }
+    }
+    if (!attachSource(false)) {
+        return false;
+    }
+    _muxer->registRtspWithoutData();
+    // DESCRIBE 后一直没有 PLAY 的打码流（如探测连接）超时回收
+    // A masked stream described but never played (e.g. a probe connection) is reclaimed after a timeout
+    startPlayWaitTimer();
+    InfoL << "mask: created " << _out_tuple.shortUrl() << " for " << _origin_url;
+    return true;
+}
+
+// 外接回放：记下起点，监听代理确认的位置 / External playback: note where it begins and listen for the positions the proxy confirms
+void MaskSource::setupExtPlayback(const MediaSource::Ptr &src) {
+    auto ext = ExtPlaybackProxy::find(src->getMediaTuple().shortUrl());
+    if (!ext) {
+        return;
+    }
+    _ext_playback = true;
+    // 第一个输出关键帧就是注册的起点 / The first output keyframe is the registered begin
+    _ext_anchor_ms = ext->beginMS();
+    _ext_anchor_pending = true;
+    if (ext->endMS() > ext->originMS()) {
+        _ext_duration_sec = (ext->endMS() - ext->originMS()) / 1000.0f;
+    }
+    weak_ptr<MaskSource> weak_self = shared_from_this();
+    auto src_key = src->getMediaTuple().shortUrl();
+    auto poller = _poller;
+    NoticeCenter::Instance().addListener(this, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned,
+        [weak_self, src_key, poller](const string &key, const uint64_t &position_ms) {
+            if (key != src_key) {
+                return;
+            }
+            poller->async([weak_self, position_ms]() {
+                if (auto strong_self = weak_self.lock()) {
+                    strong_self->onExtPositioned(position_ms);
+                }
+            }, false);
+        });
+}
+
+// 建输出 muxer、按源流的 track 加输出 track / Create the output muxer and add tracks after the source's
+bool MaskSource::setupOutput(const MediaSource::Ptr &src, const MultiMediaSourceMuxer::Ptr &src_muxer) {
     ProtocolOption option;
     option.enable_rtsp = true;
     option.enable_rtmp = false;
@@ -261,37 +425,7 @@ bool MaskSource::setup() {
     option.modify_stamp = ProtocolOption::kModifyStampOff;
     option.paced_sender_ms = 0;
 
-    if (!_replay) {
-        if (auto ext = ExtPlaybackProxy::find(src->getMediaTuple().shortUrl())) {
-            _ext_playback = true;
-            // 第一个输出关键帧就是注册的起点 / The first output keyframe is the registered begin
-            _ext_anchor_ms = ext->beginMS();
-            _ext_anchor_pending = true;
-            weak_ptr<MaskSource> weak_self = shared_from_this();
-            auto src_key = src->getMediaTuple().shortUrl();
-            auto poller = _poller;
-            NoticeCenter::Instance().addListener(this, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned,
-                [weak_self, src_key, poller](const string &key, const uint64_t &position_ms) {
-                    if (key != src_key) {
-                        return;
-                    }
-                    poller->async([weak_self, position_ms]() {
-                        if (auto strong_self = weak_self.lock()) {
-                            strong_self->onExtPositioned(position_ms);
-                        }
-                    }, false);
-                });
-        }
-    }
-    float duration = 0;
-    if (_replay) {
-        duration = src_muxer->getDuration();
-    } else if (_ext_playback) {
-        auto ext = ExtPlaybackProxy::find(src->getMediaTuple().shortUrl());
-        if (ext && ext->endMS() > ext->originMS()) {
-            duration = (ext->endMS() - ext->originMS()) / 1000.0f;
-        }
-    }
+    float duration = _replay ? src_muxer->getDuration() : _ext_duration_sec;
     {
         lock_guard<mutex> lck(_muxer_mtx);
         // 回放打码流（本机回放、外接回放）都是点播：RTP 绝对时间 = 起点 + 帧时间戳（直播按墙钟算，不能用），
@@ -325,32 +459,14 @@ bool MaskSource::setup() {
         _muxer->addTrack(track->clone());
     }
     if (!_video_track) {
-        WarnL << "mask: source has no video: " << _origin_url;
+        if (hasVideo(src, false)) {
+            WarnL << "mask: source video not ready within general.maxStreamWaitMS (no keyframe yet): " << _origin_url;
+        } else {
+            WarnL << "mask: source has no video: " << _origin_url;
+        }
         return false;
     }
     _muxer->addTrackCompleted();
-    {
-        lock_guard<mutex> lck(s_bframe_mtx);
-        _b_frames = s_bframe_sources.count(bframeKey(src->getMediaTuple(), _replay)) > 0;
-    }
-    // 打码流在 DESCRIBE 时就要能找到，而画面要到 PLAY 建立引擎会话后才有：先送视频的 SPS/PPS（不含画面）让视频
-    // track 就绪，音频直通（音频不打码）；纯视频源直接注册
-    // The masked stream must be findable at DESCRIBE while its video only starts after PLAY: feed the video
-    // SPS/PPS (no picture) so the video track gets ready and pass audio through (audio is not masked);
-    // a video-only source is registered right away
-    if (auto video = dynamic_pointer_cast<VideoTrack>(_video_track)) {
-        for (auto &frame : video->getConfigFrames()) {
-            _muxer->inputFrame(frame);
-        }
-    }
-    if (!attachSource(false)) {
-        return false;
-    }
-    _muxer->registRtspWithoutData();
-    // DESCRIBE 后一直没有 PLAY 的打码流（如探测连接）超时回收
-    // A masked stream described but never played (e.g. a probe connection) is reclaimed after a timeout
-    startPlayWaitTimer();
-    InfoL << "mask: created " << _out_tuple.shortUrl() << " for " << _origin_url;
     return true;
 }
 
@@ -369,9 +485,9 @@ Json::Value MaskSource::buildOpenRequest() const {
     // 码率未知时为 0（引擎按输出档位表取码率，不受原始码率限制）/ 0 when unknown (the engine then uses its tier table)
     source["bitrate_kbps"] = _video_track->getBitRate() / 1000;
     // B 帧按 pts != dts 判断（DESCRIBE 后已经在看源流的帧）。没看到时按无 B 帧：摄像头一般是 IPPP；
-    // 会话中途发现 B 帧时关闭打码流并记下，重连后的 OPEN 带 true（见 onSourceFrame）
+    // 会话中途发现 B 帧时关闭打码流并记下，重连后的 OPEN 带 true（见 checkBFrames）
     // B-frames are detected by pts != dts (frames have been seen since DESCRIBE). None seen means no B-frames
-    // (cameras are usually IPPP); finding them mid-session closes the stream and remembers it (see onSourceFrame)
+    // (cameras are usually IPPP); finding them mid-session closes the stream and remembers it (see checkBFrames)
     source["b_frames"] = _b_frames;
     req["source"] = source;
     Json::Value params;
@@ -423,14 +539,23 @@ void MaskSource::activate(const EventPoller::Ptr &caller, AcquireCB cb) {
     _waiters.emplace_back(caller, std::move(cb));
     _state = State::kOpening;
     GET_CONFIG(string, socket_path, Mask::kSocketPath);
-    GET_CONFIG(int, open_timeout_ms, Mask::kOpenTimeoutMS);
+    GET_CONFIG(int, reply_timeout_ms, Mask::kOpenTimeoutMS);
     _client = make_shared<MaskEngineClient>(_poller);
     weak_ptr<MaskSource> weak_self = shared_from_this();
-    _client->open(socket_path, buildOpenRequest(), open_timeout_ms, [weak_self](const MaskEngineClient::OpenResult &result) {
+    _client->open(socket_path, buildOpenRequest(), reply_timeout_ms, [weak_self](const MaskEngineClient::OpenResult &result) {
         if (auto strong_self = weak_self.lock()) {
             strong_self->onOpened(result);
         }
     });
+}
+
+void MaskSource::notifyWaiters(bool ok, const string &code) {
+    auto waiters = std::move(_waiters);
+    _waiters.clear();
+    for (auto &w : waiters) {
+        auto cb = w.second;
+        w.first->async([cb, ok, code]() { cb(ok, code); });
+    }
 }
 
 void MaskSource::onOpened(const MaskEngineClient::OpenResult &result) {
@@ -439,19 +564,17 @@ void MaskSource::onOpened(const MaskEngineClient::OpenResult &result) {
     }
     if (!result.ok) {
         WarnL << "mask: edge-mask rejected " << _out_tuple.shortUrl() << ": " << result.code << " " << result.message;
-        auto waiters = std::move(_waiters);
-        _waiters.clear();
-        for (auto &w : waiters) {
-            auto cb = w.second;
-            auto code = result.code;
-            w.first->async([cb, code]() { cb(false, code); });
-        }
+        notifyWaiters(false, result.code);
         shutdown("open failed: " + result.code);
         return;
     }
 
     _state = State::kActive;
-    InfoL << "mask: session opened " << _out_tuple.shortUrl() << ", output " << Json::FastWriter().write(result.ack);
+    auto plan = Json::FastWriter().write(result.ack);
+    if (!plan.empty() && plan.back() == '\n') {
+        plan.pop_back();
+    }
+    InfoL << "mask: session opened " << _out_tuple.shortUrl() << ", output " << plan;
     weak_ptr<MaskSource> weak_self = shared_from_this();
     _client->setOnFrame([weak_self](const MaskProto::FrameInfo &frame) {
         if (auto strong_self = weak_self.lock()) {
@@ -482,13 +605,7 @@ void MaskSource::onOpened(const MaskEngineClient::OpenResult &result) {
         strong_self->checkStall();
         return 1000;
     });
-
-    auto waiters = std::move(_waiters);
-    _waiters.clear();
-    for (auto &w : waiters) {
-        auto cb = w.second;
-        w.first->async([cb]() { cb(true, ""); });
-    }
+    notifyWaiters(true, "");
 }
 
 void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
@@ -496,28 +613,7 @@ void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
         return;
     }
     if (frame->getTrackType() == TrackAudio) {
-        if (_await_seek) {
-            // 回放 seek 后、新位置的关键帧之前到达的音频属于旧位置（回放从关键帧读起，新位置的第一帧是视频关键帧）
-            // After a replay seek, audio before the keyframe at the new position belongs to the old one (the replay
-            // reads from a keyframe, so the new position starts with a video keyframe)
-            return;
-        }
-        // 音频不进引擎，直通；重新订阅时 GOP 缓存里的音频会再来一遍，按时间戳去重（seek 时重新开始）
-        // Audio bypasses the engine; re-attaching replays the GOP cache, so drop audio already passed through
-        // (restarted at a seek)
-        if (_have_audio_dts && frame->dts() <= _last_audio_dts) {
-            return;
-        }
-        _have_audio_dts = true;
-        _last_audio_dts = frame->dts();
-        if (_ext_playback) {
-            extShiftFirst(_ext_audio_shift, _ext_video_shift, frame->dts());
-            auto shifted = std::make_shared<FrameStamp>(frame);
-            shifted->setStamp(extShifted(_ext_audio_shift, frame->dts()), extShifted(_ext_audio_shift, frame->pts()));
-            _muxer->inputFrame(shifted);
-            return;
-        }
-        _muxer->inputFrame(frame);
+        onSourceAudio(frame);
         return;
     }
     if (frame->getTrackType() != TrackVideo) {
@@ -528,19 +624,8 @@ void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
     }
     _last_src_video_dts = frame->dts();
     _have_src_video_dts = true;
-    if (!_b_frames && frame->pts() != frame->dts()) {
-        // 发现 B 帧：引擎按无 B 帧做了低延迟解码，继续送画面会出错。记下后关闭（会话已建立时），观看端重连后按 B 帧重新开
-        // B-frames found: the engine decodes in low-latency mode assuming none, so pictures would break. Remember it
-        // and close (if the session is up); the viewer reconnects and the next OPEN declares B-frames
-        _b_frames = true;
-        if (auto src = _src.lock()) {
-            lock_guard<mutex> lck(s_bframe_mtx);
-            s_bframe_sources[bframeKey(src->getMediaTuple(), _replay)] = true;
-        }
-        if (_state == State::kActive) {
-            shutdown("source has B-frames, reopen with b_frames=true");
-            return;
-        }
+    if (checkBFrames(frame)) {
+        return;
     }
     if (_state != State::kActive) {
         // 引擎会话建立前不处理视频 / No video before the engine session is up
@@ -548,62 +633,126 @@ void MaskSource::onSourceFrame(const Frame::Ptr &frame) {
     }
     // 把同一时间戳的 SPS/PPS/切片合成一个访问单元 / Merge SPS/PPS/slices of one timestamp into an access unit
     _merger.inputFrame(frame, [this](uint64_t dts, uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
-        if (_await_ext_position) {
-            // 外接回放 seek 后、源确认新位置前的帧都属于旧位置（源的时间戳是连续的，不能按时间戳判断）
-            // After an external playback seek, frames before the source confirms the position belong to the old one
-            // (the source's stamps run on continuously, so stamps cannot tell)
-            return;
-        }
-        if (_await_seek) {
-            // seek 后在新位置的关键帧之前，丢掉旧位置还在路上的帧（时间戳是会话 npt，与 seek 目标同一时间轴）。
-            // 新位置的关键帧：靠近 seek 目标，或者离开了旧位置（回放会退到 GOP 起点、遇到录像空洞会跳到下一个分片，
-            // 落点可能离目标很远）。两者都分不清时（落点离目标远、又靠近旧位置），旧帧早已处理完，过一会儿接受下一个关键帧
-            // After a seek, drop frames of the old position still in flight until a keyframe of the new position
-            // (stamps are session npt, the same timeline as the seek target): one near the target, or one away from
-            // the old position (the replay backs up to a GOP start or skips a recording gap to the next segment, so it
-            // can land far from the target). When neither tells (landed far from the target but near the old
-            // position), the old frames are long gone after a moment, so the next keyframe is taken
-            static constexpr int64_t kSeekToleranceMS = 10 * 1000;
-            static constexpr uint64_t kSeekSettleMS = 2000;
-            if (!key_frame) {
-                return;
-            }
-            auto near = [&](uint64_t at) { return std::llabs((int64_t)dts - (int64_t)at) <= kSeekToleranceMS; };
-            if (!near(_seek_target_ms) && (!_have_seek_from || near(_seek_from_ms)) && _seek_ticker.elapsedTime() < kSeekSettleMS) {
-                return;
-            }
-            _await_seek = false;
-        }
-        if (_in_gate) {
-            if (!key_frame) {
-                return;
-            }
-            _in_gate = false;
-        }
-        GET_CONFIG(size_t, max_pending, Mask::kMaxPendingFrames);
-        if (_replay) {
-            // 回放不丢帧（下载生成文件不能缺内容）：积压超过阈值时暂停回放读取，引擎发送缓冲排空后恢复
-            // Replays never drop frames (generated downloads must be complete): pause reading the replay when the
-            // backlog exceeds the threshold, resume when the engine send buffer drains
-            _client->sendFrame(_epoch, key_frame, pts, buffer->data(), buffer->size());
-            ++_sent_since_output;
-            if (!_backpressure && _client->pendingMessages() > max_pending) {
-                setBackpressure(true);
-            }
-            return;
-        }
-        if (_client->pendingMessages() > max_pending) {
-            // 直播：引擎处理不过来时丢到下一个关键帧，绝不送出未打码的帧 / Live: engine overloaded, drop to the next keyframe
-            _in_gate = true;
-            if (_drop_log.elapsedTime() > 5000) {
-                _drop_log.resetTime();
-                WarnL << "mask: edge-mask backlog, dropping to next keyframe: " << _out_tuple.shortUrl();
-            }
-            return;
-        }
-        _client->sendFrame(_epoch, key_frame, pts, buffer->data(), buffer->size());
-        ++_sent_since_output;
+        onMergedVideo(dts, pts, buffer, key_frame);
     });
+}
+
+void MaskSource::onSourceAudio(const Frame::Ptr &frame) {
+    if (_await_seek || _await_ext_position) {
+        // seek 后、新位置的画面之前到达的音频属于旧位置（回放从关键帧读起，新位置的第一帧是视频关键帧；外接回放要等源确认位置）
+        // Audio arriving after a seek and before the new position's pictures belongs to the old position (a replay
+        // reads from a keyframe, so the new position starts with a video keyframe; an external playback waits for the
+        // source to confirm the position)
+        return;
+    }
+    // 音频不进引擎，直通；重新订阅时 GOP 缓存里的音频会再来一遍，按时间戳去重（seek 时重新开始）
+    // Audio bypasses the engine; re-attaching replays the GOP cache, so drop audio already passed through
+    // (restarted at a seek)
+    if (_have_audio_dts && frame->dts() <= _last_audio_dts) {
+        return;
+    }
+    _have_audio_dts = true;
+    _last_audio_dts = frame->dts();
+    if (_ext_playback) {
+        extShiftFirst(_ext_audio_shift, _ext_video_shift, frame->dts());
+        auto shifted = std::make_shared<FrameStamp>(frame);
+        shifted->setStamp(extShifted(_ext_audio_shift, frame->dts()), extShifted(_ext_audio_shift, frame->pts()));
+        _muxer->inputFrame(shifted);
+        return;
+    }
+    _muxer->inputFrame(frame);
+}
+
+bool MaskSource::checkBFrames(const Frame::Ptr &frame) {
+    if (_b_frames || frame->pts() == frame->dts()) {
+        return false;
+    }
+    // 发现 B 帧：引擎按无 B 帧做了低延迟解码，继续送画面会出错。记下后关闭（会话已建立时），观看端重连后按 B 帧重新开
+    // B-frames found: the engine decodes in low-latency mode assuming none, so pictures would break. Remember it
+    // and close (if the session is up); the viewer reconnects and the next OPEN declares B-frames
+    _b_frames = true;
+    if (auto src = _src.lock()) {
+        lock_guard<mutex> lck(s_bframe_mtx);
+        s_bframe_sources[bframeKey(src->getMediaTuple(), _replay)] = true;
+    }
+    if (_state == State::kActive) {
+        shutdown("source has B-frames, reopen with b_frames=true");
+        return true;
+    }
+    return false;
+}
+
+bool MaskSource::passInputGates(uint64_t dts, bool key_frame) {
+    if (_await_ext_position) {
+        // 外接回放 seek 后、源确认新位置前的帧都属于旧位置（源的时间戳是连续的，不能按时间戳判断）
+        // After an external playback seek, frames before the source confirms the position belong to the old one
+        // (the source's stamps run on continuously, so stamps cannot tell)
+        return false;
+    }
+    if (_await_seek) {
+        // seek 后在新位置的关键帧之前，丢掉旧位置还在路上的帧（时间戳是会话 npt，与 seek 目标同一时间轴）。
+        // 新位置的关键帧：靠近 seek 目标，或者离开了旧位置（回放会退到 GOP 起点、遇到录像空洞会跳到下一个分片，
+        // 落点可能离目标很远）。两者都分不清时（落点离目标远、又靠近旧位置），旧帧早已处理完，过一会儿接受下一个关键帧
+        // After a seek, drop frames of the old position still in flight until a keyframe of the new position
+        // (stamps are session npt, the same timeline as the seek target): one near the target, or one away from
+        // the old position (the replay backs up to a GOP start or skips a recording gap to the next segment, so it
+        // can land far from the target). When neither tells (landed far from the target but near the old
+        // position), the old frames are long gone after a moment, so the next keyframe is taken
+        static constexpr int64_t kSeekToleranceMS = 10 * 1000;
+        static constexpr uint64_t kSeekSettleMS = 2000;
+        if (!key_frame) {
+            return false;
+        }
+        auto near = [dts](uint64_t at) { return std::llabs((int64_t)dts - (int64_t)at) <= kSeekToleranceMS; };
+        const bool near_target = near(_seek_target_ms);
+        const bool left_old_position = _have_seek_from && !near(_seek_from_ms);
+        const bool settled = _seek_ticker.elapsedTime() >= kSeekSettleMS;
+        if (!near_target && !left_old_position && !settled) {
+            return false;
+        }
+        _await_seek = false;
+    }
+    if (_await_in_keyframe) {
+        if (!key_frame) {
+            return false;
+        }
+        _await_in_keyframe = false;
+    }
+    return true;
+}
+
+void MaskSource::onMergedVideo(uint64_t dts, uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
+    if (!passInputGates(dts, key_frame)) {
+        return;
+    }
+    // 限的是发往引擎、还没写进 socket 的消息数，每帧一条消息 / The limit counts messages to the engine not yet written
+    // to the socket, one message per frame
+    GET_CONFIG(size_t, max_pending, Mask::kMaxPendingFrames);
+    if (_replay) {
+        // 回放不丢帧（下载生成文件不能缺内容）：积压超过阈值时暂停回放读取，引擎发送缓冲排空后恢复
+        // Replays never drop frames (generated downloads must be complete): pause reading the replay when the
+        // backlog exceeds the threshold, resume when the engine send buffer drains
+        sendToEngine(pts, buffer, key_frame);
+        if (!_backpressure && _client->pendingMessages() > max_pending) {
+            setBackpressure(true);
+        }
+        return;
+    }
+    if (_client->pendingMessages() > max_pending) {
+        // 直播：引擎处理不过来时丢到下一个关键帧，绝不送出未打码的帧 / Live: engine overloaded, drop to the next keyframe
+        _await_in_keyframe = true;
+        if (_live_drop_log.elapsedTime() > 5000) {
+            _live_drop_log.resetTime();
+            WarnL << "mask: edge-mask backlog, dropping to next keyframe: " << _out_tuple.shortUrl();
+        }
+        return;
+    }
+    sendToEngine(pts, buffer, key_frame);
+}
+
+void MaskSource::sendToEngine(uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
+    _client->sendFrame(_epoch, key_frame, pts, buffer->data(), buffer->size());
+    ++_sent_since_output;
 }
 
 // 回放源在 RTP 扩展头里带每帧的绝对时间（窗口起点 + 会话 NPT），拉流端（edgebox）用它显示和定位播放进度；
@@ -635,9 +784,16 @@ void MaskSource::setBackpressure(bool on) {
         return;
     }
     _backpressure = on;
-    if (_drop_log.elapsedTime() > 5000) {
-        _drop_log.resetTime();
-        InfoL << "mask: replay back-pressure " << (on ? "on" : "off") << ": " << _out_tuple.shortUrl();
+    // “开”限频记录；记过“开”之后的“关”一定记下，日志里的最后状态总是对的
+    // "On" is logged rate-limited; an "off" after a logged "on" is always logged, so the last state in the log is right
+    static constexpr uint64_t kLogIntervalMS = 5000;
+    if (on && _backpressure_log.elapsedTime() > kLogIntervalMS) {
+        _backpressure_log.resetTime();
+        _backpressure_logged = true;
+        InfoL << "mask: replay back-pressure on: " << _out_tuple.shortUrl();
+    } else if (!on && _backpressure_logged) {
+        _backpressure_logged = false;
+        InfoL << "mask: replay back-pressure off: " << _out_tuple.shortUrl();
     }
     applySourcePause();
 }
@@ -656,11 +812,11 @@ void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame) {
         // seek 前的残帧 / Leftovers from before a seek
         return;
     }
-    if (_out_gate) {
+    if (_await_out_keyframe) {
         if (!frame.keyFrame()) {
             return;
         }
-        _out_gate = false;
+        _await_out_keyframe = false;
     }
     if (_replay && !_rtp_ext_synced) {
         syncRtpExtTime();
@@ -729,16 +885,22 @@ void MaskSource::shutdown(const string &reason) {
     if (_state == State::kClosed) {
         return;
     }
-    InfoL << "mask: close " << _out_tuple.shortUrl() << ", reason: " << reason;
+    // 正常回收（没人看、没人播、接口关闭、源流结束）记 INFO，其他都是失败关闭，记 WARN
+    // Routine closes (no viewer, never played, closed by api, source closed) are INFO; anything else failed, WARN
+    static const char *kRoutine[] = { "no viewer", "never played", "closed by api", "source closed" };
+    bool routine = false;
+    for (auto r : kRoutine) {
+        routine = routine || reason == r;
+    }
+    if (routine) {
+        InfoL << "mask: close " << _out_tuple.shortUrl() << ", reason: " << reason;
+    } else {
+        WarnL << "mask: close " << _out_tuple.shortUrl() << " on failure: " << reason;
+    }
     _state = State::kClosed;
     // 从注册表移除放到最后（异步）：注册表持有本对象，移除后它可能立即析构
     // Remove from the registry last (async): the registry owns this object, which may die right after
-    auto waiters = std::move(_waiters);
-    _waiters.clear();
-    for (auto &w : waiters) {
-        auto cb = w.second;
-        w.first->async([cb]() { cb(false, "closed"); });
-    }
+    notifyWaiters(false, "closed");
     if (_play_wait_timer) {
         _play_wait_timer->cancel();
         _play_wait_timer = nullptr;
@@ -796,6 +958,16 @@ void MaskSource::onExtPositioned(uint64_t position_ms) {
     _ext_anchor_pending = true;
 }
 
+// 两个常数的关系：kMarginMS 是给时间戳留的余量（各轨从第一帧往前 10 秒起算，确保对齐绝对时间时“位置 - 时间戳”为正）；
+// kSameTimelineMS 判断两轨是不是同一时间轴：同一摄像头的音视频第一帧相差通常在 1 秒内，各自独立计时的两轨则相差很大
+// （任意值、墙钟），30 秒足以把两者分开。后到的一轨借用先到一轨的偏移时，如果它的第一帧比先到的早 kMarginMS 以上
+// （差在 10～30 秒之间，实际不会出现），它开头早于偏移的时间戳会被压到 0
+// How the two constants relate: kMarginMS is headroom for the stamps (each track counts from 10 s before its first
+// frame, so "position - stamp" stays positive when aligning the absolute time); kSameTimelineMS tells whether two
+// tracks share a timeline: audio and video of one camera start within about a second of each other, while tracks
+// on independent clocks differ widely (anything, wall clock), and 30 s separates the two. When the later track
+// borrows the earlier track's shift and its first frame is more than kMarginMS earlier (a 10-30 s gap, not seen in
+// practice), its first stamps below the shift are clamped to 0
 void MaskSource::extShiftFirst(ExtShift &mine, const ExtShift &other, uint64_t stamp) {
     if (mine.set) {
         return;
@@ -840,59 +1012,81 @@ string MaskSource::getOriginUrl(MediaSource &sender) const {
 // frames are posted to _poller in order too), which keeps the order without blocking the calling thread
 bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
     auto src = _src.lock();
-    if (_ext_playback && src) {
-        // 第一次 PLAY 从注册的位置开始：拉流端的第一次 PLAY 常带 npt=0（gortsplib 总是带），不是 seek
-        // The first PLAY starts where the playback was registered: a puller's first PLAY often carries npt=0
-        // (gortsplib always does), which is not a seek
-        if (!_played) {
-            return true;
-        }
-        // 外接回放：切到新 epoch、关闸门、清空引擎，再让代理向源发 seek；源确认新位置前的帧全部丢掉（onExtPositioned）。
-        // 源拒绝时代理结束拉流，打码流随之关闭，拉流端会按目标位置重新注册
-        // External playback: new epoch, gates closed, engine flushed, then the proxy seeks the source; every frame
-        // before the source confirms the position is dropped (onExtPositioned). A refusal ends the pull and this
-        // masked stream with it; the puller registers again at the target
-        auto self = shared_from_this();
-        _poller->async([self]() {
-            if (self->_state == State::kClosed) {
-                return;
-            }
-            self->switchEpoch();
-            self->_await_ext_position = true;
-            // 源一直不确认时关闭，不让画面停在旧位置 / Close if the source never confirms, never staying at the old position
-            if (self->_ext_seek_timer) {
-                self->_ext_seek_timer->cancel();
-            }
-            GET_CONFIG(int, open_timeout_ms, Mask::kOpenTimeoutMS);
-            weak_ptr<MaskSource> weak_self = self;
-            self->_ext_seek_timer = self->_poller->doDelayTask(open_timeout_ms, [weak_self]() -> uint64_t {
-                auto strong_self = weak_self.lock();
-                if (strong_self && strong_self->_await_ext_position) {
-                    strong_self->shutdown("external playback seek not confirmed");
-                }
-                return 0;
-            });
-        });
-        if (!src->seekTo(stamp)) {
-            _poller->async([self]() {
-                self->_await_ext_position = false;
-                if (self->_ext_seek_timer) {
-                    self->_ext_seek_timer->cancel();
-                    self->_ext_seek_timer = nullptr;
-                }
-            });
-            return false;
-        }
-        return true;
-    }
-    if (!_replay || !src) {
+    if (!src) {
         return false;
     }
-    // 先切到新 epoch、关闸门、发 FLUSH，再让回放会话 seek：新位置的帧到达时一定已经属于新 epoch；
-    // 旧位置还在路上的帧由 _await_seek 丢掉（见 onSourceFrame）
-    // Switch to the new epoch, close the gates and send FLUSH first, then seek the replay: frames of the new
-    // position always arrive under the new epoch; old frames still in flight are dropped by _await_seek (see
-    // onSourceFrame)
+    if (_ext_playback) {
+        return seekExtPlayback(src, stamp);
+    }
+    if (_replay) {
+        return seekLocalReplay(src, stamp);
+    }
+    return false;
+}
+
+void MaskSource::enterEpoch(uint32_t epoch) {
+    _epoch = epoch;
+    _merger.clear();
+    _await_in_keyframe = true;
+    _await_out_keyframe = true;
+    _sent_since_output = 0;
+    _last_output.resetTime();
+}
+
+void MaskSource::switchEpoch() {
+    enterEpoch(_epoch + 1);
+    dropOutputCache();
+    if (_state == State::kActive) {
+        _client->flush(_epoch);
+    }
+}
+
+// 外接回放：切到新 epoch、关闸门、清空引擎，再让代理向源发 seek；源确认新位置前的帧全部丢掉（onExtPositioned）。
+// 源拒绝时代理结束拉流，打码流随之关闭，拉流端会按目标位置重新注册
+// External playback: new epoch, gates closed, engine flushed, then the proxy seeks the source; every frame before
+// the source confirms the position is dropped (onExtPositioned). A refusal ends the pull and this masked stream with
+// it; the puller registers again at the target
+bool MaskSource::seekExtPlayback(const MediaSource::Ptr &src, uint32_t stamp) {
+    auto self = shared_from_this();
+    _poller->async([self]() {
+        if (self->_state == State::kClosed) {
+            return;
+        }
+        self->switchEpoch();
+        self->_await_ext_position = true;
+        // 源一直不确认时关闭，不让画面停在旧位置 / Close if the source never confirms, never staying at the old position
+        if (self->_ext_seek_timer) {
+            self->_ext_seek_timer->cancel();
+        }
+        GET_CONFIG(int, reply_timeout_ms, Mask::kOpenTimeoutMS);
+        weak_ptr<MaskSource> weak_self = self;
+        self->_ext_seek_timer = self->_poller->doDelayTask(reply_timeout_ms, [weak_self]() -> uint64_t {
+            auto strong_self = weak_self.lock();
+            if (strong_self && strong_self->_await_ext_position) {
+                strong_self->shutdown("external playback seek not confirmed");
+            }
+            return 0;
+        });
+    });
+    if (!src->seekTo(stamp)) {
+        _poller->async([self]() {
+            self->_await_ext_position = false;
+            if (self->_ext_seek_timer) {
+                self->_ext_seek_timer->cancel();
+                self->_ext_seek_timer = nullptr;
+            }
+        });
+        return false;
+    }
+    return true;
+}
+
+// 本机回放：先切到新 epoch、关闸门、发 FLUSH，再让回放会话 seek：新位置的帧到达时一定已经属于新 epoch；
+// 旧位置还在路上的帧由 _await_seek 丢掉（见 passInputGates）
+// Local replay: switch to the new epoch, close the gates and send FLUSH first, then seek the replay: frames of the
+// new position always arrive under the new epoch; old frames still in flight are dropped by _await_seek (see
+// passInputGates)
+bool MaskSource::seekLocalReplay(const MediaSource::Ptr &src, uint32_t stamp) {
     auto self = shared_from_this();
     _poller->async([self, stamp]() {
         if (self->_state == State::kClosed) {
@@ -933,22 +1127,6 @@ bool MaskSource::seekTo(MediaSource &sender, uint32_t stamp) {
     return true;
 }
 
-// 切到新 epoch：清掉合帧缓存、关两道闸门、丢掉输出缓存，让引擎丢弃旧 epoch 的帧；卡住检测从这里重新计数
-// Switch to a new epoch: clear the merger, close both gates, drop the output cache and have the engine drop the
-// old epoch's frames; the stall check counts again from here
-void MaskSource::switchEpoch() {
-    ++_epoch;
-    _merger.clear();
-    _in_gate = true;
-    _out_gate = true;
-    dropOutputCache();
-    _sent_since_output = 0;
-    _last_output.resetTime();
-    if (_state == State::kActive) {
-        _client->flush(_epoch);
-    }
-}
-
 bool MaskSource::pause(MediaSource &sender, bool pause) {
     auto src = _src.lock();
     if (_ext_playback && src) {
@@ -981,10 +1159,10 @@ void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB c
         caller->async([cb]() { cb(true, ""); });
         return;
     }
-    GET_CONFIG(int, open_timeout_ms, Mask::kOpenTimeoutMS);
+    GET_CONFIG(int, reply_timeout_ms, Mask::kOpenTimeoutMS);
     const uint32_t epoch = _epoch + 1;
     weak_ptr<MaskSource> weak_self = shared_from_this();
-    _client->requestSpeed(speed, epoch, open_timeout_ms, [weak_self, speed, epoch, caller, cb](bool ok, const string &reason) {
+    _client->requestSpeed(speed, epoch, reply_timeout_ms, [weak_self, speed, epoch, caller, cb](bool ok, const string &reason) {
         auto strong_self = weak_self.lock();
         if (!strong_self || strong_self->_state != State::kActive) {
             caller->async([cb]() { cb(false, "closed"); });
@@ -996,7 +1174,7 @@ void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB c
             strong_self->_granted_speed = speed;
             strong_self->_granted_epoch = epoch;
         } else {
-            WarnL << "mask: edge-mask refused speed " << speed << " for " << strong_self->_out_tuple.shortUrl() << ": " << reason;
+            WarnL << "mask: speed " << speed << " not granted for " << strong_self->_out_tuple.shortUrl() << ": " << reason;
         }
         caller->async([cb, ok, reason]() { cb(ok, reason); });
     });
@@ -1004,10 +1182,22 @@ void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB c
 
 bool MaskSource::speed(MediaSource &sender, float speed) {
     auto src = _src.lock();
-    if (!(_replay || _ext_playback) || !src || !src->speed(speed)) {
+    if (!(_replay || _ext_playback) || !src) {
         return false;
     }
     weak_ptr<MaskSource> weak_self = shared_from_this();
+    if (!src->speed(speed)) {
+        // 引擎已按新倍速重建、源流却没改成：两边对不上，关闭打码流（fail-closed），拉流端重新注册
+        // The engine rebuilt for the new speed but the source did not change: they disagree, so close the masked
+        // stream (fail-closed) and let the puller register again
+        _poller->async([weak_self, speed]() {
+            auto strong_self = weak_self.lock();
+            if (strong_self && strong_self->_granted_speed == speed && strong_self->_granted_epoch != strong_self->_epoch) {
+                strong_self->shutdown("source refused speed " + to_string(speed) + " granted by edge-mask");
+            }
+        });
+        return false;
+    }
     _poller->async([weak_self, speed]() {
         auto strong_self = weak_self.lock();
         if (!strong_self || strong_self->_state == State::kClosed) {
@@ -1018,12 +1208,7 @@ bool MaskSource::speed(MediaSource &sender, float speed) {
             strong_self->_granted_epoch != strong_self->_epoch) {
             // 引擎已确认：从新倍速的关键帧开始、用新 epoch 送帧；旧 epoch 的输出不再分发
             // Confirmed by the engine: send from a keyframe at the new speed under the new epoch; old output is dropped
-            strong_self->_epoch = strong_self->_granted_epoch;
-            strong_self->_merger.clear();
-            strong_self->_in_gate = true;
-            strong_self->_out_gate = true;
-            strong_self->_sent_since_output = 0;
-            strong_self->_last_output.resetTime();
+            strong_self->enterEpoch(strong_self->_granted_epoch);
         }
         strong_self->_granted_speed = 0;
     });

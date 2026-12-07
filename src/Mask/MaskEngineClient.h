@@ -24,16 +24,19 @@ namespace mediakit {
 
 // 与 edge-mask 的一个打码会话（一条 unix socket 连接）。所有回调都在构造时给的 poller 线程上执行，
 // 每个回调最多一次失败通知：open 失败走 open 的回调，open 成功后的失败走 onError。
+// Windows 上没有 unix socket，open 一律以 engine-unavailable 失败。
 // One edge-mask session (one unix socket connection). All callbacks run on the poller given at
 // construction; a failure is reported once: through the open callback before OPEN_ACK, through
-// onError afterwards.
+// onError afterwards. Windows has no unix sockets there, so open always fails with engine-unavailable.
 class MaskEngineClient : public std::enable_shared_from_this<MaskEngineClient> {
 public:
     using Ptr = std::shared_ptr<MaskEngineClient>;
 
     struct OpenResult {
         bool ok = false;
-        std::string code;     // 引擎回的 reason（busy / engine-unavailable / bad-request）或本地原因（timeout / disconnected / ...）
+        // 引擎回的 reason（busy / engine-unavailable / bad-request / internal）或本地原因（timeout / disconnected / protocol / ...）
+        // The engine's reason (busy / engine-unavailable / bad-request / internal) or a local one (timeout / disconnected / protocol / ...)
+        std::string code;
         std::string message;
         Json::Value ack;      // OPEN_ACK 内容 / OPEN_ACK content
     };
@@ -46,7 +49,9 @@ public:
     explicit MaskEngineClient(toolkit::EventPoller::Ptr poller);
     ~MaskEngineClient();
 
-    // 连接并发送 OPEN，等到 OPEN_ACK / ERROR / 超时后回调一次 / Connect, send OPEN and report OPEN_ACK / ERROR / timeout once
+    // 连接并发送 OPEN，等到 OPEN_ACK / ERROR / 超时后回调一次。cb 总是异步执行（本地立即失败也是），绝不在 open() 返回前执行
+    // Connect, send OPEN and report OPEN_ACK / ERROR / timeout once. cb always runs asynchronously (immediate local
+    // failures included), never before open() returns
     void open(const std::string &socket_path, const Json::Value &request, int timeout_ms, OpenCB cb);
     void setOnFrame(FrameCB cb) { _on_frame = std::move(cb); }
     void setOnError(ErrorCB cb) { _on_error = std::move(cb); }
@@ -54,10 +59,15 @@ public:
     // pts 为 ZLM 的毫秒时间戳，线上按微秒传（OUT_FRAME 原样带回）/ pts in ZLM milliseconds, sent as microseconds
     void sendFrame(uint32_t epoch, bool key_frame, uint64_t pts_ms, const char *data, size_t size);
     void flush(uint32_t epoch);
-    // 改倍速：发 SPEED（新倍速 + 新 epoch），等 SPEED_ACK 后回调一次（ok=false 表示引擎资源不足，会话保持原倍速）；
-    // 超时视为会话失败（走 onError，fail-closed）
-    // Speed change: send SPEED (speed + new epoch) and report SPEED_ACK once (ok=false: refused, the session keeps the
-    // old speed); a timeout fails the session (onError, fail-closed)
+    // 改倍速：发 SPEED（新倍速 + 新 epoch），等 SPEED_ACK 后回调 cb 一次，cb 一定会被调用：
+    // - ok=true：引擎已按新倍速重建；
+    // - ok=false、reason 以 busy 开头：引擎资源不够，会话保持原倍速；其他 reason：引擎拒绝（bad-request 等）、
+    //   上一个 SPEED 还没回复（pending）、会话已关闭（closed）、会话失败（超时等，同时走 onError，fail-closed）
+    // Speed change: send SPEED (speed + new epoch) and call cb once with the SPEED_ACK; cb is always called:
+    // - ok=true: the engine rebuilt the session at the new speed;
+    // - ok=false with a reason starting with busy: no room, the session keeps the old speed; any other reason: the
+    //   engine refused (bad-request etc.), a previous SPEED is still unanswered (pending), the session is closed
+    //   (closed), or the session failed (a timeout etc., also reported through onError, fail-closed)
     void requestSpeed(float speed, uint32_t epoch, int timeout_ms, SpeedCB cb);
     // 发送缓冲排空时回调（背压恢复用）/ Called when the send buffer drains (to resume after back-pressure)
     void setOnDrain(DrainCB cb);
@@ -69,6 +79,7 @@ public:
     bool opened() const { return _opened; }
 
 private:
+    std::string connectEngine(const std::string &socket_path);
     void onMessage(const MaskProto::Message &msg);
     void fail(const std::string &code, const std::string &message);
     void send(std::string data);

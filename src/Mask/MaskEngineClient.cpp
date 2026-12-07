@@ -10,9 +10,11 @@
 
 #include "MaskEngineClient.h"
 
+#if !defined(_WIN32)
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 #include <cerrno>
 #include <cstring>
 
@@ -40,45 +42,62 @@ MaskEngineClient::~MaskEngineClient() {
     }
 }
 
-void MaskEngineClient::open(const string &socket_path, const Json::Value &request, int timeout_ms, OpenCB cb) {
-    _on_open = std::move(cb);
+// 连接 edge-mask 的 unix socket，失败时返回原因（空表示成功）/ Connect to edge-mask's unix socket; returns why it failed (empty on success)
+string MaskEngineClient::connectEngine(const string &socket_path) {
+#if defined(_WIN32)
+    return "unix sockets are not supported on this platform";
+#else
     // 非阻塞 connect：本机 unix socket 的 connect 立即完成或立即失败；edge-mask 卡住、监听队列满时返回 EAGAIN，
     // 按引擎不可用处理，不会阻塞源流所在的线程
     // Non-blocking connect: on a local unix socket it completes or fails right away; when edge-mask hangs and its
     // listen queue is full it returns EAGAIN, taken as engine unavailable, never blocking the source's poller
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
-        fail("engine-unavailable", string("socket(): ") + strerror(errno));
-        return;
+        return string("socket(): ") + strerror(errno);
     }
     SockUtil::setNoBlocked(fd, true);
     struct sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     if (socket_path.size() >= sizeof(addr.sun_path)) {
         ::close(fd);
-        fail("engine-unavailable", "socket path too long: " + socket_path);
-        return;
+        return "socket path too long: " + socket_path;
     }
     strncpy(addr.sun_path, socket_path.data(), sizeof(addr.sun_path) - 1);
     if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
         auto err = string("connect ") + socket_path + ": " + strerror(errno);
         ::close(fd);
-        fail("engine-unavailable", err);
-        return;
+        return err;
     }
     _sock = Socket::createSocket(_poller, false);
     if (!_sock->fromSock(fd, SockNum::Sock_TCP)) {
-        fail("engine-unavailable", "attach socket to poller failed");
+        return "attach socket to poller failed";
+    }
+    return "";
+#endif
+}
+
+void MaskEngineClient::open(const string &socket_path, const Json::Value &request, int timeout_ms, OpenCB cb) {
+    _on_open = std::move(cb);
+    weak_ptr<MaskEngineClient> weak_self = shared_from_this();
+    auto err = connectEngine(socket_path);
+    if (!err.empty()) {
+        // 本地立即失败也在 poller 上异步回调，与其他结果一致（cb 绝不在 open() 返回前执行）
+        // An immediate local failure is reported asynchronously on the poller too, like every other result (cb never
+        // runs before open() returns)
+        _poller->async([weak_self, err]() {
+            if (auto strong_self = weak_self.lock()) {
+                strong_self->fail("engine-unavailable", err);
+            }
+        }, false);
         return;
     }
-    weak_ptr<MaskEngineClient> weak_self = shared_from_this();
     _sock->setOnRead([weak_self](Buffer::Ptr &buf, struct sockaddr *, int) {
         auto strong_self = weak_self.lock();
         if (!strong_self || strong_self->_closed) {
             return;
         }
         if (!strong_self->_decoder.input(buf->data(), buf->size())) {
-            strong_self->fail("protocol", "malformed message from edge-mask");
+            strong_self->fail("protocol", "malformed message from edge-mask: " + strong_self->_decoder.lastError());
         }
     });
     _sock->setOnErr([weak_self](const SockException &ex) {
@@ -141,7 +160,7 @@ void MaskEngineClient::onMessage(const MaskProto::Message &msg) {
             reader.parse(msg.payload, err);
             auto reason = err["reason"].asString();
             if (reason.empty()) {
-                reason = msg.type == MaskProto::kBusy ? "busy" : "error";
+                reason = msg.type == MaskProto::kBusy ? MaskProto::kReasonBusy : "error";
             }
             fail(reason, err["detail"].asString());
             return;
@@ -158,21 +177,38 @@ void MaskEngineClient::onMessage(const MaskProto::Message &msg) {
             return;
         }
         case MaskProto::kSpeedAck: {
+            // 一次只有一个 SPEED 在等回复（见 requestSpeed），引擎按顺序逐个回复，所以收到的 SPEED_ACK 就是它的
+            // Only one SPEED awaits its answer at a time (see requestSpeed) and the engine answers in order, so this
+            // SPEED_ACK is that one's
+            if (!_on_speed) {
+                fail("protocol", "SPEED_ACK without a pending SPEED");
+                return;
+            }
+            Json::Value ack;
+            Json::Reader reader;
+            if (!reader.parse(msg.payload, ack) || !ack.isObject() || !ack["ok"].isBool()) {
+                fail("protocol", "malformed SPEED_ACK from edge-mask");
+                return;
+            }
             if (_speed_timer) {
                 _speed_timer->cancel();
                 _speed_timer = nullptr;
             }
             auto cb = std::move(_on_speed);
             _on_speed = nullptr;
-            if (!cb) {
-                // 没有在等的 SPEED（超时后才到）：忽略 / No pending SPEED (arrived after the timeout): ignore
-                return;
-            }
-            Json::Value ack;
-            Json::Reader reader;
-            reader.parse(msg.payload, ack);
             bool ok = ack["ok"].asBool();
-            cb(ok, ok ? "" : ack["reason"].asString() + " " + ack["detail"].asString());
+            string reason;
+            if (!ok) {
+                reason = ack["reason"].asString();
+                if (reason.empty()) {
+                    reason = "refused";
+                }
+                auto detail = ack["detail"].asString();
+                if (!detail.empty()) {
+                    reason += " " + detail;
+                }
+            }
+            cb(ok, reason);
             return;
         }
         default:
@@ -194,9 +230,14 @@ void MaskEngineClient::fail(const string &code, const string &message) {
         _speed_timer->cancel();
         _speed_timer = nullptr;
     }
+    // 还在等 SPEED_ACK 的请求按失败回复，不让它的 PLAY 一直等 / A SPEED still awaiting its answer fails, so its PLAY is answered
+    auto speed_cb = std::move(_on_speed);
     _on_speed = nullptr;
     if (_sock) {
         _sock->closeSock();
+    }
+    if (speed_cb) {
+        speed_cb(false, code + ": " + message);
     }
     if (!_opened) {
         auto cb = std::move(_on_open);
@@ -236,13 +277,15 @@ void MaskEngineClient::flush(uint32_t epoch) {
 
 void MaskEngineClient::requestSpeed(float speed, uint32_t epoch, int timeout_ms, SpeedCB cb) {
     if (_closed) {
+        cb(false, "closed");
         return;
     }
-    if (auto prev = std::move(_on_speed)) {
-        // 上一个 SPEED 还没回复就来了新的：上一个按失败回复，不让它的 PLAY 一直等
-        // A new SPEED before the previous one was answered: answer the previous as failed so its PLAY does not hang
-        _on_speed = nullptr;
-        prev(false, "superseded");
+    if (_on_speed) {
+        // 一次只发一个 SPEED：SPEED_ACK 不带请求标识，只能按顺序对应。上一个还没回复时新的直接按失败回复
+        // One SPEED at a time: SPEED_ACK carries no request id and is matched by order only. While one is unanswered
+        // a new one fails right away
+        cb(false, "pending");
+        return;
     }
     _on_speed = std::move(cb);
     Json::Value v;
@@ -278,6 +321,7 @@ void MaskEngineClient::close() {
     _on_open = nullptr;
     _on_error = nullptr;
     _on_frame = nullptr;
+    auto speed_cb = std::move(_on_speed);
     _on_speed = nullptr;
     _on_drain = nullptr;
     if (_speed_timer) {
@@ -299,6 +343,9 @@ void MaskEngineClient::close() {
             sock->closeSock();
             return 0;
         });
+    }
+    if (speed_cb) {
+        speed_cb(false, "closed");
     }
 }
 

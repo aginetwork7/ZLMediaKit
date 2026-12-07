@@ -109,24 +109,26 @@ bool MediaSink::inputFrame(const Frame::Ptr &frame) {
 
 void MediaSink::checkTrackIfReady() {
     if (!_all_track_ready && !_track_ready_callback.empty()) {
-        for (auto it = _track_map.begin(); it != _track_map.end();) {
-            auto &track = it->second.first;
-            if (track->getTrackType() == TrackAudio && dropFrozenAudio(track)) {
-                it = _track_map.erase(it);
+        GET_CONFIG(bool, drop_frozen_audio, General::kDropFrozenAudio);
+        for (auto track_it = _track_map.begin(); track_it != _track_map.end();) {
+            auto &track = track_it->second.first;
+            if (drop_frozen_audio && track->getTrackType() == TrackAudio && dropFrozenAudio(track)) {
+                track_it = _track_map.erase(track_it);
                 continue;
             }
-            auto &pr = *it++;
+            auto &pr = *track_it++;
             // 有视频时，音频的时间戳至少前进过一次才算就绪（时间戳不动的音频会被移除）；纯音频流没有别的 track，照常就绪
             // With video, an audio track is ready only after its stamp has advanced once (frozen audio gets dropped);
             // an audio-only stream has nothing else, so its audio gets ready as usual
-            auto stamp_ok = track->getTrackType() != TrackAudio || _audio_stamp[pr.first].advanced || !getTrack(TrackVideo, false);
+            auto stamp_ok = !drop_frozen_audio || track->getTrackType() != TrackAudio || _audio_stamp[pr.first].advanced
+                || !getTrack(TrackVideo, false);
             if (pr.second.second && track->ready() && stamp_ok) {
                 // Track由未就绪状态转换成就绪状态，我们就触发onTrackReady回调  [AUTO-TRANSLATED:f8975e53]
                 // When a Track transitions from an unready state to a ready state, we trigger the onTrackReady callback
-                auto it = _track_ready_callback.find(pr.first);
-                if (it != _track_ready_callback.end()) {
-                    it->second();
-                    _track_ready_callback.erase(it);
+                auto cb_it = _track_ready_callback.find(pr.first);
+                if (cb_it != _track_ready_callback.end()) {
+                    cb_it->second();
+                    _track_ready_callback.erase(cb_it);
                 }
             }
         }
@@ -192,7 +194,7 @@ void MediaSink::checkTrackIfReady() {
 void MediaSink::checkAudioStamp(const Frame::Ptr &frame) {
     auto &st = _audio_stamp[frame->getIndex()];
     if (st.frames++ == 0) {
-        st.first_frame.resetTime();
+        st.since_first_frame.resetTime();
         st.last_dts = frame->dts();
         return;
     }
@@ -210,11 +212,11 @@ void MediaSink::checkAudioStamp(const Frame::Ptr &frame) {
     ++st.stalled;
     // 就绪后时间戳停住：播放端会没声音，限频打印便于排查 / Stalled after ready: viewers get no sound; rate-limited log
     static constexpr size_t kStalledWarnFrames = 50;
-    if (_all_track_ready && st.stalled >= kStalledWarnFrames && (!st.warned || st.warn.elapsedTime() > 60 * 1000)) {
+    if (_all_track_ready && st.stalled >= kStalledWarnFrames && (!st.warned || st.since_last_warn.elapsedTime() > 60 * 1000)) {
         WarnL << "Audio timestamp stopped advancing, viewers will get no sound: " << sinkName() << ", codec "
               << frame->getCodecName() << ", dts " << st.last_dts << ", stalled frames " << st.stalled;
         st.warned = true;
-        st.warn.resetTime();
+        st.since_last_warn.resetTime();
     }
 }
 
@@ -229,7 +231,7 @@ bool MediaSink::dropFrozenAudio(const Track::Ptr &track) {
     auto index = track->getIndex();
     auto it = _audio_stamp.find(index);
     if (it == _audio_stamp.end() || it->second.advanced || it->second.frames < kFrozenFrames
-        || it->second.first_frame.elapsedTime() < kFrozenMS) {
+        || it->second.since_first_frame.elapsedTime() < kFrozenMS) {
         return false;
     }
     if (!getTrack(TrackVideo, false)) {
@@ -243,7 +245,7 @@ bool MediaSink::dropFrozenAudio(const Track::Ptr &track) {
     }
     WarnL << "Audio timestamp never advances, audio track dropped (live/record/replay will have no audio): " << sinkName()
           << ", codec " << track->getCodecName() << ", index " << index << ", dts " << it->second.last_dts << ", frames "
-          << it->second.frames << " in " << it->second.first_frame.elapsedTime()
+          << it->second.frames << " in " << it->second.since_first_frame.elapsedTime()
           << "ms. The source sends a constant audio RTP timestamp (RTCP SR rtp_stamp = 0 is the usual sign)";
     _track_ready_callback.erase(index);
     _frame_unread.erase(index);

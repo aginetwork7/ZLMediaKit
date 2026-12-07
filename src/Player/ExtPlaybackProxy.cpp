@@ -26,8 +26,7 @@ static mutex s_mtx;
 static unordered_map<string, weak_ptr<ExtPlaybackProxy>> s_proxies;
 
 bool ExtPlaybackProxy::requested(const mINI &args) {
-    auto it = args.find("ext_playback_begin");
-    return it != args.end() && it->second.as<uint64_t>() > 0;
+    return ExtPlaybackWindow::parse(args).valid();
 }
 
 ExtPlaybackProxy::Ptr ExtPlaybackProxy::find(const string &stream_key) {
@@ -48,12 +47,7 @@ ExtPlaybackProxy::~ExtPlaybackProxy() {
 }
 
 void ExtPlaybackProxy::play(const string &url) {
-    _begin_ms = (*this)["ext_playback_begin"].as<uint64_t>() * 1000;
-    _origin_ms = (*this)["ext_playback_origin"].as<uint64_t>() * 1000;
-    if (!_origin_ms || _origin_ms > _begin_ms) {
-        _origin_ms = _begin_ms;
-    }
-    _end_ms = (*this)["ext_playback_end"].as<uint64_t>() * 1000;
+    _window = ExtPlaybackWindow::parse(*this);
     {
         lock_guard<mutex> lck(s_mtx);
         s_proxies[_key] = static_pointer_cast<ExtPlaybackProxy>(shared_from_this());
@@ -71,7 +65,7 @@ void ExtPlaybackProxy::play(const string &url) {
         }
         // 参数类型与监听者完全一致（const 左值引用）/ Argument types match the listeners exactly (const lvalue refs)
         const string &key = strong_self->_key;
-        const uint64_t position_ms = strong_self->_origin_ms + rtsp->getExtPositionMS();
+        const uint64_t position_ms = strong_self->_window.origin_ms + rtsp->getExtPositionMS();
         InfoL << "ext playback positioned: " << key << " at " << position_ms;
         NoticeCenter::Instance().emitEvent(kBroadcastExtPlaybackPositioned, key, position_ms);
     });
@@ -83,50 +77,60 @@ shared_ptr<RtspPlayer> ExtPlaybackProxy::rtspPlayer() const {
     return rtsp && rtsp->isExtPlayback() ? rtsp : nullptr;
 }
 
+// seek / 暂停 / 倍速在会话线程上被调用，转到代理的 poller 上执行；结果由源确认（seek）或失败时结束拉流（见 RtspPlayer）
+// seek / pause / speed are called on the session's thread and run on the proxy's poller; the source confirms them
+// (seek) or a failure ends the pull (see RtspPlayer)
 bool ExtPlaybackProxy::seekTo(MediaSource &sender, uint32_t stamp) {
-    auto rtsp = rtspPlayer();
-    if (!rtsp) {
-        return false;
-    }
-    if (_end_ms && _origin_ms + stamp >= _end_ms) {
+    if (_window.end_ms && _window.origin_ms + stamp >= _window.end_ms) {
         WarnL << "ext playback seek beyond the window: " << _key << " position " << stamp;
         return false;
     }
-    weak_ptr<RtspPlayer> weak_rtsp = rtsp;
-    getPoller()->async([weak_rtsp, stamp]() {
-        if (auto strong_rtsp = weak_rtsp.lock()) {
-            strong_rtsp->seekToPosition(stamp);
-        }
-    }, false);
+    forward("seek", [stamp](RtspPlayer &player) {
+        player.extSeekTo(stamp);
+        return true;
+    });
     return true;
 }
 
 bool ExtPlaybackProxy::pause(MediaSource &sender, bool pause) {
-    auto rtsp = rtspPlayer();
-    if (!rtsp) {
-        return false;
-    }
-    weak_ptr<RtspPlayer> weak_rtsp = rtsp;
-    getPoller()->async([weak_rtsp, pause]() {
-        if (auto strong_rtsp = weak_rtsp.lock()) {
-            strong_rtsp->pause(pause);
-        }
-    }, false);
+    forward("pause", [pause](RtspPlayer &player) {
+        // 没暂停时的“恢复”什么也不发（拉流端每次 PLAY 都会带一次）/ A resume while not paused sends nothing (every PLAY of the puller brings one)
+        bool sends = pause || player.isExtPaused();
+        player.pause(pause);
+        return sends;
+    });
     return true;
 }
 
 bool ExtPlaybackProxy::speed(MediaSource &sender, float speed) {
-    auto rtsp = rtspPlayer();
-    if (!rtsp || speed <= 0) {
+    if (speed <= 0) {
         return false;
     }
-    weak_ptr<RtspPlayer> weak_rtsp = rtsp;
-    getPoller()->async([weak_rtsp, speed]() {
-        if (auto strong_rtsp = weak_rtsp.lock()) {
-            strong_rtsp->speed(speed);
+    forward("speed", [speed](RtspPlayer &player) {
+        player.speed(speed);
+        return true;
+    });
+    return true;
+}
+
+void ExtPlaybackProxy::forward(const char *what, function<bool(RtspPlayer &player)> op) {
+    weak_ptr<ExtPlaybackProxy> weak_self = static_pointer_cast<ExtPlaybackProxy>(shared_from_this());
+    string name = what;
+    getPoller()->async([weak_self, name, op]() {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
+        }
+        auto rtsp = strong_self->rtspPlayer();
+        if (!rtsp) {
+            // 正在重连：打码流等不到确认会自行关闭 / Reconnecting: the masked stream closes itself when no confirmation comes
+            WarnL << "ext playback " << name << " dropped, the source is not playing: " << strong_self->_key;
+            return;
+        }
+        if (op(*rtsp)) {
+            strong_self->disableRetry();
         }
     }, false);
-    return true;
 }
 
 } // namespace mediakit

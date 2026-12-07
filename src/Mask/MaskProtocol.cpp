@@ -77,19 +77,33 @@ bool parseFrame(const Message &msg, FrameInfo &out) {
     return true;
 }
 
+bool Decoder::fail(std::string error) {
+    _error = std::move(error);
+    return false;
+}
+
 bool Decoder::input(const char *data, size_t size) {
-    _buf.append(data, size);
+    // 没有残留时直接在输入上解析，不先拷进缓冲 / With nothing left over, parse the input in place instead of copying it first
+    const bool in_place = _buf.empty();
+    if (!in_place) {
+        _buf.append(data, size);
+    }
+    const char *base = in_place ? data : _buf.data();
+    const size_t total = in_place ? size : _buf.size();
     size_t offset = 0;
-    while (_buf.size() - offset >= kHeaderSize) {
-        const char *h = _buf.data() + offset;
-        if (getLE<uint16_t>(h) != kMagic || static_cast<uint8_t>(h[2]) != kVersion) {
-            return false;
+    while (total - offset >= kHeaderSize) {
+        const char *h = base + offset;
+        if (getLE<uint16_t>(h) != kMagic) {
+            return fail("bad magic " + std::to_string(getLE<uint16_t>(h)));
+        }
+        if (static_cast<uint8_t>(h[2]) != kVersion) {
+            return fail("protocol version " + std::to_string(static_cast<uint8_t>(h[2])) + ", expected " + std::to_string(kVersion));
         }
         size_t length = getLE<uint32_t>(h + 4);
         if (length > kMaxPayload) {
-            return false;
+            return fail("payload of " + std::to_string(length) + " bytes over the limit");
         }
-        if (_buf.size() - offset < kHeaderSize + length) {
+        if (total - offset < kHeaderSize + length) {
             break;
         }
         Message msg;
@@ -97,11 +111,15 @@ bool Decoder::input(const char *data, size_t size) {
         msg.payload.assign(h + kHeaderSize, length);
         offset += kHeaderSize + length;
         if (isFrame(msg.type) && length < kFrameFieldsSize) {
-            return false;
+            return fail("frame message type " + std::to_string(msg.type) + " shorter than its fields");
         }
         _cb(msg);
     }
-    _buf.erase(0, offset);
+    if (in_place) {
+        _buf.assign(data + offset, size - offset);
+    } else {
+        _buf.erase(0, offset);
+    }
     return true;
 }
 

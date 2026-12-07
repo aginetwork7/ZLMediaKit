@@ -28,6 +28,10 @@ using namespace std;
 namespace mediakit {
 
 enum PlayType { type_play = 0, type_pause, type_seek, type_speed };
+
+// 外接回放控制的位置参数：当前位置（发送时取）/ Position argument of an external playback control: the current
+// position, taken when sent
+static constexpr uint32_t kExtCurrentPosition = (uint32_t)-1;
 enum class BeatType : uint32_t { both = 0, rtcp, cmd  };
 
 RtspPlayer::RtspPlayer(const EventPoller::Ptr &poller)
@@ -91,19 +95,14 @@ void RtspPlayer::play(const string &strUrl) {
     _beat_type = (*this)[Client::kRtspBeatType].as<int>();
     _beat_interval_ms = (*this)[Client::kBeatIntervalMS].as<int>();
     _speed = (*this)[Client::kRtspSpeed].as<float>();
-    _ext_begin_ms = (*this)["ext_playback_begin"].as<uint64_t>() * 1000;
-    if (_ext_begin_ms) {
-        _ext_origin_ms = (*this)["ext_playback_origin"].as<uint64_t>() * 1000;
-        if (!_ext_origin_ms || _ext_origin_ms > _ext_begin_ms) {
-            _ext_origin_ms = _ext_begin_ms;
-        }
-        _ext_end_ms = (*this)["ext_playback_end"].as<uint64_t>() * 1000;
-        _ext_clock = (*this)["ext_playback_range"] != "npt";
-        _ext_pos_ms = (uint32_t)(_ext_begin_ms - _ext_origin_ms);
+    _ext_window = ExtPlaybackWindow::parse(*this);
+    if (_ext_window.valid()) {
+        _ext_pos_ms = (uint32_t)(_ext_window.begin_ms - _ext_window.origin_ms);
         _ext_speed = 1.0f;
         _ext_playing = false;
         _ext_paused = false;
         _ext_inflight = false;
+        _ext_reply_timer = nullptr;
         _ext_next = nullptr;
         _ext_next_speed = 0;
     }
@@ -492,7 +491,7 @@ void RtspPlayer::sendPause(int type, uint32_t seekMS) {
                 // 首次 PLAY 从注册的起点开始，之后按请求的位置 / The first PLAY starts at the registered begin, later ones at the position asked
                 _ext_inflight = true;
                 _ext_pending_pos_ms = type == type_play ? _ext_pos_ms : seekMS;
-                sendRtspRequest("PLAY", _control_url, { "Range", extPlayRange(_ext_pending_pos_ms) });
+                sendRtspRequest("PLAY", _control_url, { "Range", _ext_window.playRange(_ext_pending_pos_ms) });
                 break;
             }
             sendRtspRequest("PLAY", _control_url, { "Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << seekMS / 1000.0 << "-" });
@@ -517,7 +516,7 @@ void RtspPlayer::pause(bool bPause) {
             extControl(type_pause, 0);
         } else if (_ext_paused) {
             _ext_paused = false;
-            extControl(type_seek, (uint32_t)-1);
+            extControl(type_seek, kExtCurrentPosition);
         }
         return;
     }
@@ -533,19 +532,22 @@ void RtspPlayer::speed(float speed) {
             _ext_next_speed = speed;
             return;
         }
-        _ext_inflight = true;
+        extStartRequest();
         _on_response = [this, speed](const Parser &parser) {
-            if (parser.status() == "200") {
-                // 源从现在起按新倍速走 / The source runs at the new speed from now on
-                _ext_pos_ms = getExtPositionMS();
-                _ext_play_ticker.resetTime();
-                _ext_speed = speed;
-            } else {
-                WarnL << "Speed failed:" << parser.status() << " " << parser.statusStr();
+            if (parser.status() != "200") {
+                // 源没按新倍速走，而打码流和拉流端已经按新倍速了：结束拉流（打码流随之关闭），不让两边对不上
+                // The source did not take the speed while the masked stream and the puller already did: end the pull
+                // (the masked stream closes with it) instead of letting them disagree
+                extFail("speed", parser);
+                return;
             }
+            // 源从现在起按新倍速走 / The source runs at the new speed from now on
+            _ext_pos_ms = getExtPositionMS();
+            _ext_play_ticker.resetTime();
+            _ext_speed = speed;
             extSendNext();
         };
-        sendRtspRequest("PLAY", _control_url, { "Scale", StrPrinter << speed });
+        sendSpeed(speed);
         return;
     }
     sendSpeed(speed);
@@ -555,19 +557,48 @@ void RtspPlayer::sendSpeed(float speed) {
     sendRtspRequest("PLAY", _control_url, { "Scale", StrPrinter << speed });
 }
 
-void RtspPlayer::seekToPosition(uint32_t pos_ms) {
+void RtspPlayer::extSeekTo(uint32_t pos_ms) {
     _ext_paused = false;
     extControl(type_seek, pos_ms);
 }
 
-// pos_ms 为 -1 表示发送时的当前位置（恢复）/ pos_ms -1 means the position when it is sent (resume)
+// pos_ms 为 kExtCurrentPosition 表示发送时的当前位置（恢复）/ pos_ms kExtCurrentPosition means the position when it is sent (resume)
 void RtspPlayer::extControl(int type, uint32_t pos_ms) {
     if (_ext_inflight) {
         _ext_next = [this, type, pos_ms]() { extControl(type, pos_ms); };
         return;
     }
+    extStartRequest();
+    sendPause(type, pos_ms == kExtCurrentPosition ? getExtPositionMS() : pos_ms);
+}
+
+void RtspPlayer::extStartRequest() {
     _ext_inflight = true;
-    sendPause(type, pos_ms == (uint32_t)-1 ? getExtPositionMS() : pos_ms);
+    auto timeout_ms = (*this)[Client::kTimeoutMS].as<int>();
+    if (timeout_ms <= 0) {
+        timeout_ms = 10 * 1000;
+    }
+    weak_ptr<RtspPlayer> weak_self = static_pointer_cast<RtspPlayer>(shared_from_this());
+    _ext_reply_timer = std::make_shared<Timer>(timeout_ms / 1000.0f, [weak_self]() {
+        if (auto strong_self = weak_self.lock()) {
+            WarnL << "ext playback control not answered, ending the pull";
+            strong_self->_ext_reply_timer = nullptr;
+            strong_self->onPlayResult_l(SockException(Err_timeout, "ext playback control not answered"), true);
+        }
+        return false;
+    }, getPoller());
+}
+
+// 外接回放的控制失败：结束拉流，打码流随之关闭，拉流端按需要的位置重新注册（不会停在对不上的状态）
+// A failed external playback control ends the pull: the masked stream closes with it and the puller registers again
+// where it needs to be (never staying in a mismatched state)
+void RtspPlayer::extFail(const string &what, const Parser &parser) {
+    WarnL << "ext playback " << what << " failed: " << parser.status() << " " << parser.statusStr();
+    _ext_inflight = false;
+    _ext_reply_timer = nullptr;
+    _ext_next = nullptr;
+    _ext_next_speed = 0;
+    onPlayResult_l(SockException(Err_other, StrPrinter << "rtsp " << what << " failed:" << parser.status() << " " << parser.statusStr()), true);
 }
 
 uint32_t RtspPlayer::getExtPositionMS() const {
@@ -590,19 +621,40 @@ static string extClockTime(uint64_t ms) {
     return buf;
 }
 
-string RtspPlayer::extPlayRange(uint32_t pos_ms) const {
-    auto at_ms = _ext_origin_ms + pos_ms;
-    if (_ext_clock) {
-        return "clock=" + extClockTime(at_ms) + "-" + (_ext_end_ms ? extClockTime(_ext_end_ms) : "");
+string ExtPlaybackWindow::playRange(uint32_t pos_ms) const {
+    auto at_ms = origin_ms + pos_ms;
+    if (clock) {
+        return "clock=" + extClockTime(at_ms) + "-" + (end_ms ? extClockTime(end_ms) : "");
     }
-    auto npt_ms = at_ms > _ext_begin_ms ? at_ms - _ext_begin_ms : 0;
+    auto npt_ms = at_ms > begin_ms ? at_ms - begin_ms : 0;
     return StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << npt_ms / 1000.0 << "-";
+}
+
+ExtPlaybackWindow ExtPlaybackWindow::parse(const mINI &options) {
+    ExtPlaybackWindow window;
+    auto get = [&options](const char *key) -> uint64_t {
+        auto it = options.find(key);
+        return it == options.end() ? 0 : it->second.as<uint64_t>() * 1000;
+    };
+    window.begin_ms = get("ext_playback_begin");
+    if (!window.begin_ms) {
+        return window;
+    }
+    window.origin_ms = get("ext_playback_origin");
+    if (!window.origin_ms || window.origin_ms > window.begin_ms) {
+        window.origin_ms = window.begin_ms;
+    }
+    window.end_ms = get("ext_playback_end");
+    auto it = options.find("ext_playback_range");
+    window.clock = it == options.end() || it->second != "npt";
+    return window;
 }
 
 // 回复到了，排队的下一个在这个回复处理完后发；排队的倍速跟在后面 / Answered: the queued next one goes after this
 // answer is handled, a queued speed after it
 void RtspPlayer::extSendNext() {
     _ext_inflight = false;
+    _ext_reply_timer = nullptr;
     auto next = std::move(_ext_next);
     _ext_next = nullptr;
     auto next_speed = _ext_next_speed;
@@ -627,6 +679,13 @@ void RtspPlayer::extSendNext() {
 
 void RtspPlayer::handleResPAUSE(const Parser &parser, int type) {
     if (isExtPlayback()) {
+        // 外接回放定位（seek / 恢复）不了就结束拉流：打码流随之关闭，拉流端按目标位置重新注册（不会停在旧位置）
+        // An external playback that cannot be positioned (seek / resume) ends the pull: the masked stream closes with
+        // it and the puller registers again at the target (never staying at the old position)
+        if (parser.status() != "200" && type == type_seek) {
+            extFail("seek", parser);
+            return;
+        }
         extSendNext();
     }
     if (parser.status() != "200") {
@@ -636,15 +695,7 @@ void RtspPlayer::handleResPAUSE(const Parser &parser, int type) {
                 WarnL << "Play failed:" << parser.status() << " " << parser.statusStr();
                 onPlayResult_l(SockException(Err_other, StrPrinter << "rtsp play failed:" << parser.status() << " " << parser.statusStr()), !_play_check_timer);
                 break;
-            case type_seek:
-                WarnL << "Seek failed:" << parser.status() << " " << parser.statusStr();
-                if (isExtPlayback()) {
-                    // 外接回放定位不了就结束拉流：打码流随之关闭，拉流端按目标位置重新注册（不会停在旧位置）
-                    // An external playback that cannot be positioned ends: the masked stream closes with it and the
-                    // puller registers again at the target (it never stays at the old position)
-                    onPlayResult_l(SockException(Err_other, StrPrinter << "rtsp seek failed:" << parser.status() << " " << parser.statusStr()), true);
-                }
-                break;
+            case type_seek: WarnL << "Seek failed:" << parser.status() << " " << parser.statusStr(); break;
         }
         return;
     }

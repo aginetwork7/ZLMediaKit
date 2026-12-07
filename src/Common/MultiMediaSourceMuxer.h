@@ -256,8 +256,9 @@ protected:
      */
     bool onTrackFrame(const Frame::Ptr &frame) override;
     bool onTrackFrame_l(const Frame::Ptr &frame);
-    // 用 app/stream 而不是 shortUrl()：拉流代理的源地址里可能带账号密码
-    // app/stream instead of shortUrl(): a proxy's origin url may carry credentials
+    // 用 _tuple.shortUrl()（vhost/app/stream），不用本类的 shortUrl()：后者可能返回拉流代理的源地址，其中可能带账号密码
+    // _tuple.shortUrl() (vhost/app/stream), not this class's shortUrl(): the latter may return a proxy's origin url,
+    // which can carry credentials
     std::string sinkName() const override { return _tuple.shortUrl(); }
 
 private:

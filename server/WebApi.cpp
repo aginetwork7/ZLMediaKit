@@ -614,9 +614,7 @@ void addStreamProxy(const MediaTuple &tuple, const string &url, int retry_count,
     PlayerProxy::Ptr player;
     if (ExtPlaybackProxy::requested(args)) {
         // 外接回放（打码用）：可 seek / 暂停 / 倍速的拉流代理 / External playback (for masking): a proxy with seek / pause / speed
-        player = std::make_shared<ExtPlaybackProxy>(tuple, option, retry_count);
-        std::lock_guard<std::recursive_mutex> lck(s_player_proxy._mtx);
-        s_player_proxy._map.emplace(key, player);
+        player = s_player_proxy.makeAs<ExtPlaybackProxy>(key, tuple, option, retry_count);
     } else {
         player = s_player_proxy.make(key, tuple, option, retry_count);
     }

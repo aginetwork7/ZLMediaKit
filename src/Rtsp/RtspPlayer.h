@@ -26,6 +26,21 @@ namespace mediakit {
 
 // 实现了rtsp播放器协议部分的功能，及数据接收功能  [AUTO-TRANSLATED:c1ed5c0f]
 // Implemented the rtsp player protocol part functionality, and data receiving functionality
+// 外接回放的时间窗口（addStreamProxy 的 ext_playback_* 参数，Unix 秒换成毫秒），ExtPlaybackProxy 和 RtspPlayer 共用
+// The time window of an external playback (addStreamProxy's ext_playback_* options, Unix seconds to ms), shared by
+// ExtPlaybackProxy and RtspPlayer
+struct ExtPlaybackWindow {
+    uint64_t origin_ms = 0; // 时间轴起点（没给或晚于 begin 时等于 begin）/ timeline origin (begin when missing or after begin)
+    uint64_t begin_ms = 0;  // 开始播放的时刻，源地址的起点（npt 的 0 点）/ where playback starts, npt 0 of the source URL
+    uint64_t end_ms = 0;    // 窗口终点，0 表示没有 / window end, 0 if none
+    bool clock = true;      // Range 用 clock=（绝对时间），否则 npt= / clock= ranges (absolute time), else npt=
+
+    bool valid() const { return begin_ms > 0; }
+    static ExtPlaybackWindow parse(const toolkit::mINI &options);
+    // 定位到 pos_ms（距时间轴起点的毫秒数）的 PLAY Range / The PLAY Range positioning at pos_ms (ms from the origin)
+    std::string playRange(uint32_t pos_ms) const;
+};
+
 class RtspPlayer : public PlayerBase, public toolkit::TcpClient, public RtspSplitter, public RtpReceiver {
 public:
     using Ptr = std::shared_ptr<RtspPlayer>;
@@ -47,9 +62,11 @@ public:
     // External playback (ExtPlaybackProxy, ext_playback_* options): positions are ms from the timeline origin; PLAY
     // sends the Range the source takes (clock= absolute time, or npt= from the start in the source URL), and a
     // resume after a pause continues from the current position
-    bool isExtPlayback() const { return _ext_begin_ms > 0; }
-    void seekToPosition(uint32_t pos_ms);
+    bool isExtPlayback() const { return _ext_window.valid(); }
+    // seek 到 pos_ms（距时间轴起点的毫秒数）/ Seek to pos_ms (ms from the timeline origin)
+    void extSeekTo(uint32_t pos_ms);
     uint32_t getExtPositionMS() const;
+    bool isExtPaused() const { return _ext_paused; }
 
 protected:
     // 派生类回调函数  [AUTO-TRANSLATED:61e20903]
@@ -222,12 +239,8 @@ private:
     // 用户自定义rtsp头
     StrCaseMap _custom_header;
 
-    // 外接回放，见 seekToPosition / External playback, see seekToPosition
-    std::string extPlayRange(uint32_t pos_ms) const;
-    uint64_t _ext_origin_ms = 0;   // 时间轴起点 / timeline origin (Unix ms)
-    uint64_t _ext_begin_ms = 0;    // 源地址的起点（npt 的 0 点）/ start of the source URL (npt 0)
-    uint64_t _ext_end_ms = 0;
-    bool _ext_clock = true;        // Range 用 clock=，否则 npt= / clock= ranges, else npt=
+    // 外接回放，见 extSeekTo / External playback, see extSeekTo
+    ExtPlaybackWindow _ext_window;
     uint32_t _ext_pos_ms = 0;      // 最近一次 PLAY 成功时的位置 / position of the last successful PLAY
     uint32_t _ext_pending_pos_ms = 0;
     float _ext_speed = 1.0f;
@@ -239,11 +252,17 @@ private:
     // External playback sends one PAUSE / PLAY at a time: while one is unanswered the next waits (the latest
     // only) and goes once it is answered. This client only matches the last request's answer, and a camera may
     // process a PAUSE and PLAY sent back to back out of order
+    // 拉流开始后的每个控制请求都要在 Client::kTimeoutMS 内得到回复，否则结束拉流（打码流随之关闭，fail-closed）
+    // Every control request after the pull started must be answered within Client::kTimeoutMS, or the pull ends
+    // (and the masked stream with it, fail-closed)
     bool _ext_inflight = false;
+    std::shared_ptr<toolkit::Timer> _ext_reply_timer;
     std::function<void()> _ext_next;
     float _ext_next_speed = 0;     // 排队的倍速（0 表示没有）/ queued speed (0: none)
     void extControl(int type, uint32_t pos_ms);
+    void extStartRequest();
     void extSendNext();
+    void extFail(const std::string &what, const Parser &parser);
     void sendSpeed(float speed);
 };
 

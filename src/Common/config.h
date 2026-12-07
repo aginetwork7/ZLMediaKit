@@ -412,8 +412,10 @@ extern const std::string kAuthBasic;
 // 是否开启严格SHA-256认证，开启后仅允许Digest SHA-256  [AUTO-TRANSLATED:0ea332b5]
 // Whether to enable strict SHA-256 authentication. When enabled, only Digest SHA-256 is allowed
 extern const std::string kAuthStrictSha256;
-// RTSP鉴权用户文件路径，JSON格式: {"username":"x","password":"x"}
-// RTSP auth user file path, JSON format: {"username":"x","password":"x"}
+// RTSP鉴权用户文件路径，JSON格式: {"username":"x","password":"x","app_users":[{"app":"ext","username":"y","password":"y","mask_only":true}]}
+// username/password 可播放一切；app_users（可选）的账号只能播放其 app，mask_only 时还须 mask=true
+// RTSP auth user file path, JSON format: {"username":"x","password":"x","app_users":[{"app":"ext","username":"y","password":"y","mask_only":true}]}
+// username / password play anything; an account of the optional app_users plays only its app, with mask_only only mask=true requests
 extern const std::string kAuthFile;
 // RTSP鉴权realm，配合kAuthFile使用
 // RTSP auth realm, used with kAuthFile

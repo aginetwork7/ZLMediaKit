@@ -32,10 +32,20 @@ using namespace toolkit;
 
 namespace mediakit {
 
+// 只能播放某个 app 的附加账号（可要求 mask=true），见 loadRtspAuthFile
+// An extra account limited to one app (optionally to mask=true requests), see loadRtspAuthFile
+struct RtspAppUser {
+    string app;
+    string username;
+    string password;
+    bool mask_only = false;
+};
+
 struct RtspAuthFileCache {
     string path;
     string username;
     string password;
+    vector<RtspAppUser> app_users;
     time_t mtime = 0;
     off_t size = -1;
     bool loaded = false;
@@ -54,9 +64,13 @@ static bool getFileStat(const string &path, time_t &mtime, off_t &size) {
     return true;
 }
 
-// Load RTSP auth credentials from a JSON file.
-// File format: {"username":"xxx","password":"xxx"}
-static bool loadRtspAuthFile(const string &path, string &username, string &password) {
+// 从 JSON 文件加载 RTSP 鉴权账号。username/password 可播放一切；app_users（可选）里的账号
+// 只能播放其 app 下的流，mask_only 时还必须带 mask=true（打码流）。
+// Load RTSP auth credentials from a JSON file. username / password play anything; each account of the
+// optional app_users plays only streams of its app, and with mask_only only masked (mask=true) requests.
+// File format: {"username":"xxx","password":"xxx",
+//               "app_users":[{"app":"ext","username":"xxx","password":"xxx","mask_only":true}]}
+static bool loadRtspAuthFile(const string &path, string &username, string &password, vector<RtspAppUser> &app_users) {
     if (path.empty()) {
         ErrorL << "rtsp authFile path is empty";
         return false;
@@ -77,6 +91,7 @@ static bool loadRtspAuthFile(const string &path, string &username, string &passw
     if (same_path && cache.mtime == mtime && cache.size == size) {
         username = cache.username;
         password = cache.password;
+        app_users = cache.app_users;
         return true;
     }
 
@@ -102,15 +117,70 @@ static bool loadRtspAuthFile(const string &path, string &username, string &passw
         return false;
     }
 
+    vector<RtspAppUser> new_app_users;
+    auto &users = root["app_users"];
+    if (users.isArray()) {
+        for (auto &u : users) {
+            RtspAppUser au;
+            au.app = u["app"].asString();
+            au.username = u["username"].asString();
+            au.password = u["password"].asString();
+            au.mask_only = u["mask_only"].asBool();
+            // 不完整或与主账号同名的条目忽略 / Incomplete entries, or ones named like the main account, are ignored
+            if (au.app.empty() || au.username.empty() || au.password.empty() || au.username == new_username) {
+                WarnL << "rtsp authFile: app_users entry ignored (incomplete or named like the main account): " << path;
+                continue;
+            }
+            new_app_users.emplace_back(std::move(au));
+        }
+    }
+
     cache.path = path;
     cache.username = std::move(new_username);
     cache.password = std::move(new_password);
+    cache.app_users = std::move(new_app_users);
     cache.mtime = mtime;
     cache.size = size;
     cache.loaded = true;
     username = cache.username;
     password = cache.password;
+    app_users = cache.app_users;
     return true;
+}
+
+// 按鉴权文件找出 username 播放 info 时应校验的密码：主账号可播放一切，app_users 的账号只能播放其 app
+// （mask_only 时还须 mask=true）。找不到时返回 false 并给出原因。
+// The password to check for username playing info, from the auth file: the main account plays anything,
+// an app_users account only its app (and with mask_only only mask=true requests). False, with the
+// reason, when there is none.
+static bool rtspAuthPassword(const string &auth_file, const string &username, const MediaInfo &info, string &password, string &why) {
+    string file_user, file_pwd;
+    vector<RtspAppUser> app_users;
+    if (!loadRtspAuthFile(auth_file, file_user, file_pwd, app_users)) {
+        why = "rtsp authFile load failed or credentials empty";
+        return false;
+    }
+    if (username == file_user) {
+        password = file_pwd;
+        return true;
+    }
+    for (auto &au : app_users) {
+        if (username != au.username) {
+            continue;
+        }
+        if (info.app != au.app) {
+            why = StrPrinter << "user " << username << " may not play app " << info.app;
+            return false;
+        }
+        if (au.mask_only && !MaskRequest::parse(info.params).enabled) {
+            why = StrPrinter << "user " << username << " may play masked streams only";
+            return false;
+        }
+        password = au.password;
+        return true;
+    }
+    why = StrPrinter << "unknown user: " << username;
+    return false;
 }
 
 /**
@@ -779,13 +849,9 @@ void RtspSession::onAuthDigest(const string &realm,const string &auth_md5){
     //此时可以提供明文或md5加密的密码
     GET_CONFIG(string, auth_file_digest, Rtsp::kAuthFile);
     if (!auth_file_digest.empty()) {
-        string file_user, file_pwd;
-        if (!loadRtspAuthFile(auth_file_digest, file_user, file_pwd)) {
-            onAuthFailed(realm, "rtsp authFile load failed or credentials empty");
-            return;
-        }
-        if (username != file_user) {
-            onAuthFailed(realm, StrPrinter << "username mismatch: " << username << " != " << file_user);
+        string file_pwd, why;
+        if (!rtspAuthPassword(auth_file_digest, username, _media_info, file_pwd, why)) {
+            onAuthFailed(realm, why);
             return;
         }
         invoker(false, file_pwd);
@@ -895,13 +961,9 @@ void RtspSession::onAuthSha256(const string &realm, const string &auth_sha256, c
     // 此时可以提供明文或sha256加密的密码
     GET_CONFIG(string, auth_file_sha256, Rtsp::kAuthFile);
     if (!auth_file_sha256.empty()) {
-        string file_user, file_pwd;
-        if (!loadRtspAuthFile(auth_file_sha256, file_user, file_pwd)) {
-            onAuthFailed(realm, "rtsp authFile load failed or credentials empty");
-            return;
-        }
-        if (username != file_user) {
-            onAuthFailed(realm, StrPrinter << "username mismatch: " << username << " != " << file_user);
+        string file_pwd, why;
+        if (!rtspAuthPassword(auth_file_sha256, username, _media_info, file_pwd, why)) {
+            onAuthFailed(realm, why);
             return;
         }
         invoker(false, file_pwd);

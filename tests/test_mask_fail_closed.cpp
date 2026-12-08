@@ -52,8 +52,10 @@ int main() {
 #include "Network/TcpServer.h"
 #include "Poller/EventPoller.h"
 #include "Rtsp/RtspMediaSource.h"
+#include "Rtsp/RtspMuxer.h"
 #include "Rtsp/RtspPlayer.h"
 #include "Rtsp/RtspSession.h"
+#include "RtspReplay/RtspReplayReader.h"
 #include "Util/MD5.h"
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
@@ -81,6 +83,8 @@ const string kPps = string("\x00\x00\x00\x01", 4) + string("\x68\xce\x0f\x2c\x80
 // 源流的“原始画面”和引擎的“打码画面”各带一个标记 / Raw source pictures and masked engine pictures carry a marker each
 const string kRawIdr = string("\x00\x00\x00\x01\x65\x88", 6) + "RAW-PICTURE";
 const string kMaskedIdr = string("\x00\x00\x00\x01\x65\x88", 6) + "MASKED-PICTURE";
+// 源流的 P 帧（first_mb_in_slice = 0，单独成帧）/ A source P-frame (first_mb_in_slice = 0, a frame of its own)
+const string kRawP = string("\x00\x00\x00\x01\x41\x9a", 6) + "RAW-PICTURE";
 
 bool waitUntil(const function<bool()> &cond, int timeout_ms) {
     for (int waited = 0; waited < timeout_ms; waited += 10) {
@@ -257,6 +261,41 @@ uint32_t frameEpoch(const MaskProto::Message &msg) {
     return MaskProto::parseFrame(msg, info) ? info.epoch : (uint32_t)-1;
 }
 
+// 送进引擎的源画面：序号和是否关键帧 / A source picture sent to the engine: its number and whether it is a key frame
+struct SentPicture {
+    int seq;
+    bool key;
+};
+
+vector<SentPicture> sentPictures(FakeEngine &engine) {
+    vector<SentPicture> ret;
+    static const string kTag = "RAW-PICTURE#";
+    for (auto &msg : engine.received()) {
+        MaskProto::FrameInfo info;
+        if (msg.type != MaskProto::kFrame || !MaskProto::parseFrame(msg, info)) {
+            continue;
+        }
+        string data(info.data, info.size);
+        auto pos = data.find(kTag);
+        if (pos != string::npos) {
+            ret.push_back({ atoi(data.data() + pos + kTag.size()), info.keyFrame() });
+        }
+    }
+    return ret;
+}
+
+// 收到第一个 FRAME 后停 stall_ms 不读 socket（引擎卡住），之后照常打码
+// Stop reading the socket for stall_ms after the first FRAME (a stuck engine), then mask as usual
+FakeEngine::Script stallOnce(int stall_ms) {
+    auto stalled = make_shared<atomic<bool>>(false);
+    return [stalled, stall_ms](int fd, const MaskProto::Message &msg) {
+        if (msg.type == MaskProto::kFrame && !stalled->exchange(true)) {
+            sleepMS(stall_ms);
+        }
+        return echoMasked(fd, msg);
+    };
+}
+
 class DummySession : public Session {
 public:
     using Session::Session;
@@ -270,11 +309,17 @@ class FakePlaybackEvent : public MediaSourceEvent {
 public:
     explicit FakePlaybackEvent(EventPoller::Ptr poller) : _poller(std::move(poller)) {}
     atomic<uint64_t> position { 0 };
+    atomic<bool> seek_ok { true };
     atomic<bool> speed_ok { true };
     atomic<float> last_speed { 0 };
-    atomic<int> pauses { 0 };
+    atomic<int> pause_on { 0 };
+    atomic<int> pause_off { 0 };
+    atomic<bool> paused { false };
 
     bool seekTo(MediaSource &sender, uint32_t stamp) override {
+        if (!seek_ok) {
+            return false;
+        }
         position = stamp;
         return true;
     }
@@ -283,7 +328,8 @@ public:
         return speed_ok;
     }
     bool pause(MediaSource &sender, bool pause) override {
-        ++pauses;
+        ++(pause ? pause_on : pause_off);
+        paused = pause;
         return true;
     }
     EventPoller::Ptr getOwnerPoller(MediaSource &sender) override { return _poller; }
@@ -292,11 +338,20 @@ private:
     EventPoller::Ptr _poller;
 };
 
-// 一路源流：持续送关键帧（SPS + PPS + IDR），画面带原始标记。app 为 replay 时按本机回放处理，时间戳跟着 seek 走
-// A source sending key frames carrying the raw marker. Under the replay app it is a local replay whose stamps follow seeks
+// 源流的画面：每 gop 帧一个关键帧（SPS + PPS + IDR），其余是 P 帧；每帧带原始标记和序号（RAW-PICTURE#n#），
+// 再补 pad 字节
+// Source pictures: a key frame (SPS + PPS + IDR) every gop frames, P-frames between; each carries the raw marker and
+// its number (RAW-PICTURE#n#), then pad bytes
+struct SourceShape {
+    size_t pad = 0;
+    int gop = 1;
+};
+
+// 一路源流，每 40 毫秒一帧，画面见 SourceShape。app 为 replay 时按本机回放处理，时间戳跟着 seek 走
+// A source with a picture every 40 ms, see SourceShape. Under the replay app it is a local replay whose stamps follow seeks
 class TestSource {
 public:
-    TestSource(const string &app, const string &stream, bool with_events = false) {
+    TestSource(const string &app, const string &stream, bool with_events = false, SourceShape shape = SourceShape()) {
         ProtocolOption option;
         option.enable_hls = false;
         option.enable_hls_fmp4 = false;
@@ -323,7 +378,8 @@ public:
         auto events = this->events;
         auto bframes = _bframes;
         auto dts = make_shared<uint64_t>(0);
-        _timer = _poller->doDelayTask(40, [weak_muxer, dts, events, bframes]() -> uint64_t {
+        auto seq = make_shared<uint32_t>(0);
+        _timer = _poller->doDelayTask(40, [weak_muxer, dts, events, bframes, seq, shape]() -> uint64_t {
             auto muxer = weak_muxer.lock();
             if (!muxer) {
                 return 0;
@@ -334,7 +390,14 @@ public:
                 *dts = cur;
                 events->position.compare_exchange_strong(cur, cur + 40);
             }
-            for (auto *nal : { &kSps, &kPps, &kRawIdr }) {
+            auto n = (*seq)++;
+            const bool key = n % shape.gop == 0;
+            auto picture = (key ? kRawIdr : kRawP) + "#" + to_string(n) + "#" + string(shape.pad, 'p');
+            vector<const string *> nals { &picture };
+            if (key) {
+                nals = { &kSps, &kPps, &picture };
+            }
+            for (auto *nal : nals) {
                 auto pts = *bframes ? *dts + 80 : *dts;
                 auto frame = Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), *dts, pts);
                 muxer->inputFrame(Frame::getCacheAbleFrame(frame));
@@ -586,6 +649,170 @@ void testExtPlaybackWindow() {
     CHECK_TRUE(ExtPlaybackWindow::parse(opts).origin_ms == 1700000100000ULL);
 }
 
+// 外接回放的控制队列和位置：一次一个请求，排队只留最新的控制和倍速，回复后先控制再倍速；位置随 PLAY、暂停、倍速变化
+// External playback control queue and position: one request at a time, only the latest control and speed queue, after
+// an answer the control goes before the speed; the position follows PLAY, pause and speed changes
+void testExtPlaybackControl() {
+    using Op = ExtPlaybackControl::Op;
+    using Reply = ExtPlaybackControl::Reply;
+    mINI opts;
+    opts["ext_playback_begin"] = "1700000100";
+    opts["ext_playback_origin"] = "1700000000";
+    ExtPlaybackControl ctl;
+    ctl.reset(ExtPlaybackWindow::parse(opts));
+    ExtPlaybackControl::Request req;
+
+    // 第一个 PLAY 从注册的起点开始，回复前位置不走 / The first PLAY starts at the registered begin; no progress before its answer
+    auto first = ctl.start();
+    CHECK_TRUE(first.op == Op::kPlay && first.pos_ms == 100000);
+    CHECK_TRUE(ctl.position(1000) == 100000);
+    // 等回复时：seek 排队、后来的 seek 顶掉它，倍速单独排队 / While waiting: a seek queues, a later seek replaces it, speed queues apart
+    CHECK_TRUE(!ctl.seek(5000, 1000, req));
+    CHECK_TRUE(!ctl.seek(7000, 1000, req));
+    CHECK_TRUE(!ctl.speed(2.0f, 1000, req));
+    CHECK_TRUE(ctl.onReply(true, 2000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(3000) == 101000);
+    // 回复后先发最新的 seek，倍速等它的回复 / After the answer the latest seek goes first, the speed waits for its answer
+    CHECK_TRUE(ctl.takeNext(3000, req) && req.op == Op::kSeek && req.pos_ms == 7000);
+    CHECK_TRUE(!ctl.takeNext(3000, req));
+    CHECK_TRUE(ctl.onReply(true, 3000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(4000) == 8000);
+    CHECK_TRUE(ctl.takeNext(4000, req) && req.op == Op::kSpeed && req.speed == 2.0f);
+    // 倍速回复前位置还按 1 倍走，回复后按 2 倍 / 1x until the speed is answered, 2x after
+    CHECK_TRUE(ctl.position(5000) == 9000);
+    CHECK_TRUE(ctl.onReply(true, 5000) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(5000, req));
+    CHECK_TRUE(ctl.position(6000) == 11000);
+
+    // 暂停：回复后位置停住；恢复从停住的位置继续 / Pause: the position stops once answered; resume goes on from there
+    CHECK_TRUE(ctl.pause(6000, req) && req.op == Op::kPause && ctl.paused());
+    CHECK_TRUE(ctl.onReply(true, 6500) == Reply::kDone);
+    CHECK_TRUE(ctl.position(9000) == 12000);
+    CHECK_TRUE(ctl.resume(9000, req) && req.op == Op::kSeek && req.pos_ms == 12000 && !ctl.paused());
+    CHECK_TRUE(ctl.onReply(true, 9000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(10000) == 14000);
+    // 没暂停过的恢复什么都不发 / A resume while not paused sends nothing
+    CHECK_TRUE(!ctl.resume(10000, req) && !ctl.inflight());
+
+    // 排队的恢复按发出时的位置（暂停期间不走）/ A queued resume uses the position when it goes out (still while paused)
+    CHECK_TRUE(ctl.pause(10000, req));
+    CHECK_TRUE(!ctl.resume(10000, req));
+    CHECK_TRUE(ctl.onReply(true, 10000) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(20000, req) && req.op == Op::kSeek && req.pos_ms == 14000);
+    CHECK_TRUE(ctl.onReply(true, 20000) == Reply::kDone);
+
+    // 暂停失败不算控制失败，位置照走 / A failed pause is not a failed control, the position keeps going
+    CHECK_TRUE(ctl.pause(21000, req));
+    CHECK_TRUE(ctl.onReply(false, 21000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(22000) == 18000);
+
+    // seek 失败：控制失败，清空排队 / A failed seek: the control fails and the queue is cleared
+    CHECK_TRUE(ctl.seek(30000, 22000, req));
+    CHECK_TRUE(!ctl.speed(4.0f, 22000, req));
+    CHECK_TRUE(ctl.onReply(false, 22000) == Reply::kFailed);
+    CHECK_TRUE(!ctl.takeNext(22000, req) && !ctl.inflight());
+    // 倍速失败同样结束；第一个 PLAY 失败按普通拉流失败处理 / A failed speed ends it too; a failed first PLAY is an ordinary pull failure
+    CHECK_TRUE(ctl.speed(4.0f, 23000, req));
+    CHECK_TRUE(ctl.onReply(false, 23000) == Reply::kFailed);
+    ctl.reset(ExtPlaybackWindow::parse(opts));
+    ctl.start();
+    CHECK_TRUE(ctl.onReply(false, 0) == Reply::kDone);
+    // 请求超时：清空排队 / A request timing out clears the queue
+    CHECK_TRUE(ctl.seek(1000, 0, req));
+    CHECK_TRUE(!ctl.seek(2000, 0, req));
+    ctl.abort();
+    CHECK_TRUE(!ctl.takeNext(0, req));
+}
+
+// 回放的会话 NPT：以窗口起点为原点，窗口起点早于第一个分片也对；早于窗口起点为 0；偏移超过 uint32 按上限
+// Replay session NPT: relative to the window begin, also when the window begins before the first segment; 0 before
+// the window begin; offsets past uint32 are clamped
+void testReplaySessionNpt() {
+    // 第一个分片 10:00:10 开始，窗口 10:00:00 开始 / The first segment starts at 10:00:10, the window at 10:00:00
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000010000ULL, 1700000000000ULL, 0) == 10000);
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000010000ULL, 1700000000000ULL, 5000) == 15000);
+    // 窗口从第一个分片中间开始 / The window begins inside the first segment
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000000000ULL, 1700000030000ULL, 40000) == 10000);
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000000000ULL, 1700000030000ULL, 20000) == 0);
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000000000ULL, 1700000030000ULL, 1ULL << 40) == 0xFFFFFFFFULL - 30000);
+}
+
+// RtspMuxer 跟随时间戳的 NTP：所有 track 共用第一个包的时间戳作起点，早于起点的包 NTP 也早；resetTracks 后重新取起点
+// RtspMuxer NTP following stamps: all tracks share the first packet's stamp as the origin, a packet before it gets an
+// earlier NTP; resetTracks takes a new origin
+void testRtspMuxerNtp() {
+    struct Packet {
+        TrackType type;
+        uint64_t stamp_ms;
+        uint64_t ntp_ms;
+    };
+    RtspMuxer muxer;
+    muxer.setNtpFollowStamp(true);
+    vector<Packet> out;
+    muxer.getRtpRing()->setDelegate(make_shared<RingDelegateHelper>([&](RtpPacket::Ptr rtp, bool) {
+        out.push_back({ rtp->type, (uint64_t)rtp->getStamp() * 1000 / rtp->sample_rate, rtp->ntp_stamp });
+    }));
+    auto addTracks = [&]() {
+        muxer.addTrack(make_shared<H264Track>(kSps, kPps));
+        muxer.addTrack(make_shared<G711Track>(CodecG711A, 8000, 1, 16));
+        muxer.addTrackCompleted();
+    };
+    auto video = [&](uint64_t dts) {
+        for (auto *nal : { &kSps, &kPps, &kRawIdr }) {
+            muxer.inputFrame(Frame::getCacheAbleFrame(Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), dts, dts)));
+        }
+    };
+    auto audio = [&](uint64_t dts) {
+        auto frame = FrameImp::create();
+        frame->_codec_id = CodecG711A;
+        static const string pcm(160, '\xd5');
+        frame->_buffer.assign(pcm.data(), pcm.size());
+        frame->_dts = dts;
+        muxer.inputFrame(frame);
+    };
+    // NTP 和时间戳的差在所有包上都一样，且有早于第一个包的音频 / The NTP minus the stamp is the same on every packet, and
+    // some audio is earlier than the first packet
+    auto check = [&](size_t from) {
+        CHECK_TRUE(out.size() > from + 2);
+        if (out.size() <= from + 2) {
+            return;
+        }
+        auto &first = out[from];
+        bool earlier = false;
+        for (size_t i = from; i < out.size(); ++i) {
+            CHECK_TRUE((int64_t)out[i].ntp_ms - (int64_t)out[i].stamp_ms == (int64_t)first.ntp_ms - (int64_t)first.stamp_ms);
+            if (out[i].stamp_ms < first.stamp_ms) {
+                earlier = true;
+                CHECK_TRUE(out[i].type == TrackAudio && out[i].ntp_ms < first.ntp_ms);
+            }
+        }
+        CHECK_TRUE(earlier);
+    };
+    addTracks();
+    // 视频先出（第二个视频帧把第一个推出来），之后到的音频时间戳更早 / Video goes out first (the second video frame
+    // pushes out the first), the audio after it has earlier stamps
+    video(1000);
+    video(1040);
+    audio(900);
+    audio(920);
+    video(1080);
+    CHECK_TRUE(!out.empty() && out[0].type == TrackVideo);
+    check(0);
+    auto first_ntp = out.empty() ? 0 : out[0].ntp_ms;
+
+    // resetTracks 后第一个包重新落在起点上 / After resetTracks the first packet lands on the origin again
+    muxer.resetTracks();
+    auto from = out.size();
+    addTracks();
+    video(50000);
+    video(50040);
+    audio(49900);
+    audio(49920);
+    video(50080);
+    CHECK_TRUE(out.size() > from && out[from].type == TrackVideo && out[from].ntp_ms == first_ntp);
+    check(from);
+}
+
 // MaskEngineClient：每种失败都恰好报告一次，回调总是异步 / MaskEngineClient: every failure is reported exactly once, always asynchronously
 void testClient(const EventPoller::Ptr &poller, const string &path) {
     struct OpenState {
@@ -753,8 +980,9 @@ void testMediaSinkAudio() {
             sink.inputFrame(Frame::getCacheAbleFrame(Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), dts, dts)));
         }
     };
-    // with_video / frozen 四种组合：返回就绪时的 track 数（0 表示没就绪）/ The four with_video / frozen cases: tracks when ready (0: not ready)
-    auto run = [&](bool with_video, bool frozen, int frames, int interval_ms) -> size_t {
+    // 第 i 帧音频的时间戳由 audio_dts 给出；返回就绪时的 track 数（0 表示没就绪）
+    // audio_dts gives the stamp of audio frame i; returns the tracks when ready (0: not ready)
+    auto runWith = [&](bool with_video, const function<uint64_t(int)> &audio_dts, int frames, int interval_ms) -> size_t {
         TestSink sink;
         if (with_video) {
             sink.addTrack(make_shared<H264Track>(kSps, kPps));
@@ -765,10 +993,13 @@ void testMediaSinkAudio() {
             if (with_video) {
                 videoFrames(sink, i * 20);
             }
-            sink.inputFrame(audioFrame(frozen ? 0 : i * 20));
+            sink.inputFrame(audioFrame(audio_dts(i)));
             sleepMS(interval_ms);
         }
         return sink.all_ready ? sink.getTracks(false).size() : 0;
+    };
+    auto run = [&](bool with_video, bool frozen, int frames, int interval_ms) -> size_t {
+        return runWith(with_video, [frozen](int i) -> uint64_t { return frozen ? 0 : i * 20; }, frames, interval_ms);
     };
     // 正常音频：音视频一起就绪 / Normal audio: ready with video
     CHECK_TRUE(run(true, false, 5, 10) == 2);
@@ -776,6 +1007,10 @@ void testMediaSinkAudio() {
     CHECK_TRUE(run(true, true, 40, 20) == 1);
     // 还没到阈值：不丢、也不就绪 / Below the thresholds: neither dropped nor ready
     CHECK_TRUE(run(true, true, 5, 10) == 0);
+    // 开头时间戳不动、在阈值前开始前进（15 帧、约 300 毫秒，帧数够了时间还不够）：保留，音视频一起就绪
+    // Frozen at first, advancing before the thresholds (15 frames in about 300 ms: enough frames, not enough time):
+    // kept, ready with video
+    CHECK_TRUE(runWith(true, [](int i) -> uint64_t { return i < 15 ? 0 : (i - 14) * 20; }, 25, 20) == 2);
     // 纯音频、时间戳不动：保留并就绪 / Audio only with frozen stamps: kept and ready
     CHECK_TRUE(run(false, true, 3, 10) == 1);
     // 关闭 dropFrozenAudio：按原来的方式处理 / dropFrozenAudio off: handled as before
@@ -939,6 +1174,43 @@ void testMaskSource(const EventPoller::Ptr &poller, const string &path) {
     }
 }
 
+// 直播积压：引擎卡住、待发消息超过 maxPendingFrames 时丢帧，恢复后从关键帧接着送；打码流只出引擎画面
+// Live backlog: with the engine stuck and pending messages over maxPendingFrames, frames are dropped and sending goes
+// on from a key frame afterwards; the masked stream carries engine pictures only
+void testLiveBacklog(const EventPoller::Ptr &poller, const string &path) {
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+    setConfig(Mask::kMaxPendingFrames, "2");
+    {
+        FakeEngine engine(path, stallOnce(1500));
+        SourceShape shape;
+        shape.pad = 256 * 1024;
+        shape.gop = 5;
+        TestSource live("live", "backlog", false, shape);
+        auto masked = findMasked(live, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            OutputWatcher out(masked, poller);
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            CHECK_TRUE(waitUntil([&]() { return sentPictures(engine).size() >= 30; }, 15000));
+            auto sent = sentPictures(engine);
+            CHECK_TRUE(!sent.empty() && sent.front().key);
+            bool gap = false;
+            for (size_t i = 1; i < sent.size(); ++i) {
+                if (sent[i].seq != sent[i - 1].seq + 1) {
+                    gap = true;
+                    // 丢帧之后送的第一帧一定是关键帧 / The first frame sent after a drop is always a key frame
+                    CHECK_TRUE(sent[i].key);
+                }
+            }
+            CHECK_TRUE(gap);
+            auto masked_before = out.masked();
+            CHECK_TRUE(waitUntil([&]() { return out.masked() > masked_before + 5; }, 5000));
+            CHECK_TRUE(out.raw() == 0);
+        }
+    }
+    setConfig(Mask::kMaxPendingFrames, "60");
+}
+
 uint32_t lastFrameEpoch(FakeEngine &engine) {
     auto msgs = engine.received();
     for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
@@ -1064,6 +1336,28 @@ void testMaskedPlayback(const EventPoller::Ptr &poller, const string &path) {
             CHECK_TRUE(opens == 2 && second_has_bframes);
         }
     }
+    {
+        // 回放积压：引擎卡住时暂停回放读取、不丢帧，排空后恢复 / Replay back-pressure: with the engine stuck the replay
+        // is paused instead of dropping frames, and resumed once drained
+        setConfig(Mask::kMaxPendingFrames, "2");
+        FakeEngine engine(path, stallOnce(1500));
+        SourceShape shape;
+        shape.pad = 256 * 1024;
+        TestSource replay(replay_app, "dev3/ch1/main/sid_dddd", true, shape);
+        auto masked = findMaskedPlayback(replay, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            CHECK_TRUE(waitUntil([&]() { return replay.events->pause_on.load() > 0; }, 3000));
+            CHECK_TRUE(waitUntil([&]() { return replay.events->pause_off.load() > 0 && !replay.events->paused; }, 8000));
+            CHECK_TRUE(waitUntil([&]() { return sentPictures(engine).size() >= 30; }, 8000));
+            auto sent = sentPictures(engine);
+            for (size_t i = 1; i < sent.size(); ++i) {
+                CHECK_TRUE(sent[i].seq == sent[i - 1].seq + 1);
+            }
+        }
+        setConfig(Mask::kMaxPendingFrames, "60");
+    }
 }
 
 // 一个最简单的 RTSP 客户端：每次发一个请求、读一个回复 / A minimal RTSP client: one request, one reply at a time
@@ -1156,8 +1450,9 @@ void testRtspSession(const string &path) {
     auto server = make_shared<TcpServer>();
     server->start<RtspSession>(0, "127.0.0.1");
     auto port = server->getPort();
+    // stream 不带 app 时按 live / Without an app, stream is under live
     auto describeSetup = [&](RtspTestClient &client, const string &stream, const string &transport) -> string {
-        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/live/" + stream + "?mask=true";
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/" + (stream.find('/') == string::npos ? "live/" : "") + stream + "?mask=true";
         auto sdp = client.request("DESCRIBE", url, "Accept: application/sdp\r\n");
         CHECK_TRUE(RtspTestClient::status(sdp) == 200);
         auto base = RtspTestClient::header(sdp, "Content-Base");
@@ -1217,6 +1512,35 @@ void testRtspSession(const string &path) {
         auto bad = client.request("PLAY", url, "Session: " + session_id + "\r\nScale: nan\r\n");
         CHECK_TRUE(RtspTestClient::status(bad) == 400);
     }
+    {
+        // 打码回放：引擎没名额改倍速回 453、源 seek 不成回 457，会话都保持 / Masked replay: a speed change the engine has
+        // no room for gets 453 and a seek the source refuses gets 457, the session staying in both
+        GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+            if (msg.type == MaskProto::kSpeed) {
+                return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "{\"ok\":false,\"reason\":\"busy\",\"detail\":\"no room\"}"));
+            }
+            return echoMasked(fd, msg);
+        });
+        TestSource replay(replay_app, "rtsp_replay", true);
+        CHECK_TRUE(waitUntil([&]() { return replay.find() != nullptr; }, 5000));
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, replay_app + "/rtsp_replay", tcp);
+        CHECK_TRUE(RtspTestClient::status(setup) == 200);
+        auto session_hdr = "Session: " + RtspTestClient::header(setup, "Session") + "\r\n";
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/" + replay_app + "/rtsp_replay?mask=true";
+        CHECK_TRUE(RtspTestClient::status(client.request("PLAY", url, session_hdr)) == 200);
+        auto speed = client.request("PLAY", url, session_hdr + "Scale: 2\r\n");
+        CHECK_TRUE(RtspTestClient::status(speed) == 453 && client.lastCSeqOk);
+        CHECK_TRUE(speed.find("Connection: Close") == string::npos && speed.find("Connection: close") == string::npos);
+        CHECK_TRUE(replay.events->last_speed == 0.0f);
+        replay.events->seek_ok = false;
+        auto seek = client.request("PLAY", url, session_hdr + "Range: npt=30.000-\r\n");
+        CHECK_TRUE(RtspTestClient::status(seek) == 457 && client.lastCSeqOk);
+        replay.events->seek_ok = true;
+        auto seek_ok = client.request("PLAY", url, session_hdr + "Range: npt=10.000-\r\n");
+        CHECK_TRUE(RtspTestClient::status(seek_ok) == 200 && replay.events->position >= 10000);
+    }
     server = nullptr;
     NoticeCenter::Instance().delListener(&auth_tag);
 }
@@ -1237,9 +1561,13 @@ int main() {
     testParse();
     testProtocol();
     testExtPlaybackWindow();
+    testExtPlaybackControl();
+    testReplaySessionNpt();
+    testRtspMuxerNtp();
     testClient(poller, path);
     testMediaSinkAudio();
     testMaskSource(poller, path);
+    testLiveBacklog(poller, path);
     testMaskedPlayback(poller, path);
     testRtspSession(path);
 

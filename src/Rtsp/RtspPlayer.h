@@ -26,6 +26,85 @@ namespace mediakit {
 
 // 实现了rtsp播放器协议部分的功能，及数据接收功能  [AUTO-TRANSLATED:c1ed5c0f]
 // Implemented the rtsp player protocol part functionality, and data receiving functionality
+// 外接回放的时间窗口（addStreamProxy 的 ext_playback_* 参数，Unix 秒换成毫秒），ExtPlaybackProxy 和 RtspPlayer 共用
+// The time window of an external playback (addStreamProxy's ext_playback_* options, Unix seconds to ms), shared by
+// ExtPlaybackProxy and RtspPlayer
+struct ExtPlaybackWindow {
+    uint64_t origin_ms = 0; // 时间轴起点（没给或晚于 begin 时等于 begin）/ timeline origin (begin when missing or after begin)
+    uint64_t begin_ms = 0;  // 开始播放的时刻，源地址的起点（npt 的 0 点）/ where playback starts, npt 0 of the source URL
+    uint64_t end_ms = 0;    // 窗口终点，0 表示没有 / window end, 0 if none
+    bool clock = true;      // Range 用 clock=（绝对时间），否则 npt= / clock= ranges (absolute time), else npt=
+
+    bool valid() const { return begin_ms > 0; }
+    static ExtPlaybackWindow parse(const toolkit::mINI &options);
+    // 定位到 pos_ms（距时间轴起点的毫秒数）的 PLAY Range / The PLAY Range positioning at pos_ms (ms from the origin)
+    std::string playRange(uint32_t pos_ms) const;
+};
+
+// 外接回放的控制状态（不涉及网络，RtspPlayer 负责发请求和计时）：
+// - PAUSE / PLAY 一次只发一个：上一个没回复时，后来的排队（只留最新的一个控制和最新的倍速），回复后先发控制再发倍速。
+//   ZLM 的 RTSP 客户端只认最后一个请求的回复，摄像机也可能乱序处理连发的 PAUSE 和 PLAY；
+// - 位置 = 最近一次 PLAY 成功时的位置 + 之后经过的时间 × 倍速，暂停时不走。
+// 时间都由调用方传入（毫秒），便于测试
+// Control state of an external playback (no networking; RtspPlayer sends the requests and runs the timers):
+// - One PAUSE / PLAY at a time: while one is unanswered the next waits (only the latest control and the latest speed
+//   are kept), and once answered the control goes first, then the speed. This client only matches the last
+//   request's answer, and a camera may process a PAUSE and PLAY sent back to back out of order;
+// - The position is where the last successful PLAY started plus the time since then times the speed; it stands still
+//   while paused.
+// Times are passed in by the caller (ms) so it can be tested
+class ExtPlaybackControl {
+public:
+    enum class Op { kPlay, kPause, kSeek, kSpeed };
+    struct Request {
+        Op op = Op::kPlay;
+        uint32_t pos_ms = 0; // kPlay / kSeek：定位到的位置 / kPlay / kSeek: the position to go to
+        float speed = 0;     // kSpeed
+    };
+    // 回复的处理结果 / What an answer means
+    enum class Reply {
+        kDone,   // 处理完，可以发排队的下一个 / Handled, the queued next one may go
+        kFailed, // 控制失败，应结束拉流（队列已清空）/ The control failed, end the pull (the queue is cleared)
+    };
+
+    void reset(const ExtPlaybackWindow &window);
+    // 拉流开始的第一个 PLAY（从注册的起点开始）/ The first PLAY of the pull (from the registered begin)
+    Request start();
+    // 拉流端的操作：有请求要马上发时返回 true 并填 out，正在等回复时排队并返回 false
+    // Puller operations: true with out filled when a request goes now, false when queued behind an unanswered one
+    bool pause(uint64_t now_ms, Request &out);
+    // 恢复：从当前位置继续；没暂停过时什么都不发（拉流端每次 PLAY 都带一次恢复，seek 自己的 PLAY 已经在播）
+    // Resume from the current position; nothing when not paused (every PLAY of the puller comes with one, and a seek's
+    // own PLAY already plays)
+    bool resume(uint64_t now_ms, Request &out);
+    bool seek(uint32_t pos_ms, uint64_t now_ms, Request &out);
+    bool speed(float speed, uint64_t now_ms, Request &out);
+    // 当前请求的回复 / The answer to the request in flight
+    Reply onReply(bool ok, uint64_t now_ms);
+    // 回复处理完后取排队的下一个（控制优先，倍速其次）/ After an answer, the queued next one (control first, then speed)
+    bool takeNext(uint64_t now_ms, Request &out);
+    // 请求没有回复等原因结束拉流：清空队列 / The pull ends (an unanswered request etc.): clear the queue
+    void abort();
+
+    uint32_t position(uint64_t now_ms) const;
+    bool paused() const { return _paused; }
+    bool inflight() const { return _inflight; }
+
+private:
+    bool submit(Op op, uint32_t pos_ms, uint64_t now_ms, Request &out);
+
+    uint32_t _pos_ms = 0;     // 最近一次 PLAY 成功时的位置 / position of the last successful PLAY
+    uint64_t _anchor_ms = 0;  // 那一刻的时间 / the time then
+    float _speed = 1.0f;
+    bool _playing = false;
+    bool _paused = false;     // 拉流端暂停了 / paused by the puller
+    bool _inflight = false;
+    Request _current;
+    bool _has_next = false;
+    Request _next;            // 排队的控制（只留最新的）/ the queued control (latest only)
+    float _next_speed = 0;    // 排队的倍速（0 表示没有）/ queued speed (0: none)
+};
+
 class RtspPlayer : public PlayerBase, public toolkit::TcpClient, public RtspSplitter, public RtpReceiver {
 public:
     using Ptr = std::shared_ptr<RtspPlayer>;
@@ -41,6 +120,17 @@ public:
 
     size_t getRecvSpeed() override;
     size_t getRecvTotalBytes() override;
+
+    // 外接回放（ExtPlaybackProxy，选项 ext_playback_*）：按“相对时间轴起点的毫秒数”定位，PLAY 的 Range 按源的要求发
+    // clock=（绝对时间）或 npt=（相对源地址里的起点）；暂停后恢复也从当前位置继续
+    // External playback (ExtPlaybackProxy, ext_playback_* options): positions are ms from the timeline origin; PLAY
+    // sends the Range the source takes (clock= absolute time, or npt= from the start in the source URL), and a
+    // resume after a pause continues from the current position
+    bool isExtPlayback() const { return _ext_window.valid(); }
+    // seek 到 pos_ms（距时间轴起点的毫秒数）/ Seek to pos_ms (ms from the timeline origin)
+    void extSeekTo(uint32_t pos_ms);
+    uint32_t getExtPositionMS() const;
+    bool isExtPaused() const { return _ext.paused(); }
 
 protected:
     // 派生类回调函数  [AUTO-TRANSLATED:61e20903]
@@ -212,6 +302,18 @@ private:
     std::vector<RtcpContext::Ptr> _rtcp_context;
     // 用户自定义rtsp头
     StrCaseMap _custom_header;
+
+    // 外接回放，见 extSeekTo 和 ExtPlaybackControl / External playback, see extSeekTo and ExtPlaybackControl
+    ExtPlaybackWindow _ext_window;
+    ExtPlaybackControl _ext;
+    // 拉流开始后的每个控制请求都要在 Client::kTimeoutMS 内得到回复，否则结束拉流（打码流随之关闭，fail-closed）
+    // Every control request after the pull started must be answered within Client::kTimeoutMS, or the pull ends
+    // (and the masked stream with it, fail-closed)
+    std::shared_ptr<toolkit::Timer> _ext_reply_timer;
+    void extSend(const ExtPlaybackControl::Request &req);
+    void extStartTimer();
+    bool extOnReply(bool ok, const char *what, const Parser &parser);
+    void sendSpeed(float speed);
 };
 
 } /* namespace mediakit */

@@ -140,6 +140,10 @@ public:
     const MediaTuple& getMediaTuple() const { return _tuple; }
     const ProtocolOption& getOption() const { return _option; }
 
+protected:
+    // 之后断开时不再重拉（直接回调关闭）/ No re-pull after a later disconnect (the close callback runs instead)
+    void disableRetry() { _retry_count = 0; }
+
 private:
     // MediaSourceEvent override
     bool close(MediaSource &sender) override;

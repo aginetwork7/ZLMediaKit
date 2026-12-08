@@ -1,0 +1,1582 @@
+﻿/*
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
+// 打码 fail-closed 自测：用一个假的 edge-mask（unix socket）驱动 MaskEngineClient、MaskSource 和 RTSP 会话，
+// 验证任何失败都只会失败或关闭打码流、打码流的画面只来自引擎输出。直接运行，全部通过时退出码为 0。
+// unix socket 只在 POSIX 平台上有，Windows 上直接通过
+// Fail-closed self-test of masking: a fake edge-mask (unix socket) drives MaskEngineClient, MaskSource and RTSP
+// sessions, checking that every failure only fails or closes the masked stream and that its pictures come from
+// engine output only. Run it; exit code 0 means all checks passed. Unix sockets exist on POSIX only, so on Windows it
+// just passes
+#if defined(_WIN32)
+#include <cstdio>
+int main() {
+    std::printf("SKIP: unix sockets are not available on this platform\n");
+    return 0;
+}
+#else
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <csignal>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Common/MediaSink.h"
+#include "Common/MediaSource.h"
+#include "Common/MultiMediaSourceMuxer.h"
+#include "Common/config.h"
+#include "Extension/Factory.h"
+#include "Mask/MaskEngineClient.h"
+#include "Mask/MaskProtocol.h"
+#include "Mask/MaskSource.h"
+#include "Network/Session.h"
+#include "Network/TcpServer.h"
+#include "Poller/EventPoller.h"
+#include "Rtsp/RtspMediaSource.h"
+#include "Rtsp/RtspMuxer.h"
+#include "Rtsp/RtspPlayer.h"
+#include "Rtsp/RtspSession.h"
+#include "RtspReplay/RtspReplayReader.h"
+#include "Util/MD5.h"
+#include "Util/NoticeCenter.h"
+#include "Util/logger.h"
+#include "ext-codec/G711.h"
+#include "ext-codec/H264.h"
+
+using namespace std;
+using namespace toolkit;
+using namespace mediakit;
+
+static int g_failed = 0;
+#define CHECK_TRUE(cond)                                                             \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            ++g_failed;                                                              \
+        }                                                                            \
+    } while (0)
+
+namespace {
+
+// 320x240 baseline 的 SPS / PPS（带起始码）/ SPS / PPS of a 320x240 baseline stream (with start codes)
+const string kSps = string("\x00\x00\x00\x01", 4) + string("\x67\x42\xc0\x0d\xdc\x14\x1f\xb0\x11\x00\x00\x03\x00\x01\x00\x00\x03\x00\x32\x0f\x14\x2b\x80", 23);
+const string kPps = string("\x00\x00\x00\x01", 4) + string("\x68\xce\x0f\x2c\x80", 5);
+// 源流的“原始画面”和引擎的“打码画面”各带一个标记 / Raw source pictures and masked engine pictures carry a marker each
+const string kRawIdr = string("\x00\x00\x00\x01\x65\x88", 6) + "RAW-PICTURE";
+const string kMaskedIdr = string("\x00\x00\x00\x01\x65\x88", 6) + "MASKED-PICTURE";
+// 源流的 P 帧（first_mb_in_slice = 0，单独成帧）/ A source P-frame (first_mb_in_slice = 0, a frame of its own)
+const string kRawP = string("\x00\x00\x00\x01\x41\x9a", 6) + "RAW-PICTURE";
+
+bool waitUntil(const function<bool()> &cond, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 10) {
+        if (cond()) {
+            return true;
+        }
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    return cond();
+}
+
+void sleepMS(int ms) {
+    this_thread::sleep_for(chrono::milliseconds(ms));
+}
+
+void setConfig(const string &key, const string &value) {
+    mINI::Instance()[key] = value;
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+}
+
+bool readAll(int fd, char *buf, size_t size) {
+    while (size) {
+        auto n = ::read(fd, buf, size);
+        if (n <= 0) {
+            return false;
+        }
+        buf += n;
+        size -= n;
+    }
+    return true;
+}
+
+bool writeAll(int fd, const string &data) {
+    size_t done = 0;
+    while (done < data.size()) {
+        auto n = ::write(fd, data.data() + done, data.size() - done);
+        if (n <= 0) {
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+// 假的 edge-mask：每个连接按 script 处理收到的消息；script 返回 false 时断开连接
+// Fake edge-mask: each connection hands its messages to script; script returning false drops the connection
+class FakeEngine {
+public:
+    using Script = function<bool(int fd, const MaskProto::Message &msg)>;
+
+    FakeEngine(const string &path, Script script) : _path(path), _script(std::move(script)) {
+        ::unlink(_path.data());
+        _listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, _path.data(), sizeof(addr.sun_path) - 1);
+        _ok = _listen_fd >= 0 && ::bind(_listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0
+            && ::listen(_listen_fd, 8) == 0;
+        CHECK_TRUE(_ok);
+        _thread = thread([this]() { run(); });
+    }
+
+    ~FakeEngine() {
+        _stop = true;
+        ::shutdown(_listen_fd, SHUT_RDWR);
+        ::close(_listen_fd);
+        {
+            lock_guard<mutex> lck(_mtx);
+            if (_conn_fd >= 0) {
+                ::shutdown(_conn_fd, SHUT_RDWR);
+            }
+        }
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+        ::unlink(_path.data());
+    }
+
+    vector<MaskProto::Message> received() {
+        lock_guard<mutex> lck(_mtx);
+        return _received;
+    }
+
+    size_t count(uint8_t type) {
+        size_t n = 0;
+        for (auto &msg : received()) {
+            n += msg.type == type;
+        }
+        return n;
+    }
+
+    // 已经断开的连接数 / Connections that have ended
+    int disconnects() const { return _disconnects; }
+
+private:
+    void run() {
+        while (!_stop) {
+            int fd = ::accept(_listen_fd, nullptr, nullptr);
+            if (fd < 0) {
+                return;
+            }
+            {
+                lock_guard<mutex> lck(_mtx);
+                _conn_fd = fd;
+            }
+            serve(fd);
+            {
+                lock_guard<mutex> lck(_mtx);
+                _conn_fd = -1;
+            }
+            ::close(fd);
+            ++_disconnects;
+        }
+    }
+
+    void serve(int fd) {
+        while (!_stop) {
+            char header[MaskProto::kHeaderSize];
+            if (!readAll(fd, header, sizeof(header))) {
+                return;
+            }
+            uint32_t size = (uint8_t)header[4] | ((uint8_t)header[5] << 8) | ((uint8_t)header[6] << 16) | ((uint32_t)(uint8_t)header[7] << 24);
+            MaskProto::Message msg;
+            msg.type = (uint8_t)header[3];
+            msg.payload.resize(size);
+            if (size && !readAll(fd, &msg.payload[0], size)) {
+                return;
+            }
+            {
+                lock_guard<mutex> lck(_mtx);
+                _received.push_back(msg);
+            }
+            if (!_script(fd, msg)) {
+                return;
+            }
+        }
+    }
+
+    string _path;
+    Script _script;
+    bool _ok = false;
+    int _listen_fd = -1;
+    int _conn_fd = -1;
+    atomic<bool> _stop { false };
+    atomic<int> _disconnects { 0 };
+    thread _thread;
+    mutex _mtx;
+    vector<MaskProto::Message> _received;
+};
+
+bool answerOpen(int fd) {
+    return writeAll(fd, MaskProto::encode(MaskProto::kOpenAck, "{\"width\":320,\"height\":240}"));
+}
+
+// 回复 OPEN_ACK，之后把每个 FRAME 换成打码画面回给 ZLM（epoch / pts 原样带回），SPEED 一律接受
+// Answer OPEN_ACK, then return every FRAME as a masked picture (epoch / pts echoed); every SPEED is accepted
+bool echoMasked(int fd, const MaskProto::Message &msg) {
+    switch (msg.type) {
+        case MaskProto::kOpen: return answerOpen(fd);
+        case MaskProto::kFrame: {
+            MaskProto::FrameInfo in;
+            if (!MaskProto::parseFrame(msg, in)) {
+                return false;
+            }
+            return writeAll(fd, MaskProto::encodeFrame(MaskProto::kOutFrame, in.epoch, in.keyFrame(), in.pts_us, kMaskedIdr.data(), kMaskedIdr.size()));
+        }
+        case MaskProto::kSpeed: return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "{\"ok\":true}"));
+        default: return true;
+    }
+}
+
+uint32_t frameEpoch(const MaskProto::Message &msg) {
+    MaskProto::FrameInfo info;
+    return MaskProto::parseFrame(msg, info) ? info.epoch : (uint32_t)-1;
+}
+
+// 送进引擎的源画面：序号和是否关键帧 / A source picture sent to the engine: its number and whether it is a key frame
+struct SentPicture {
+    int seq;
+    bool key;
+};
+
+vector<SentPicture> sentPictures(FakeEngine &engine) {
+    vector<SentPicture> ret;
+    static const string kTag = "RAW-PICTURE#";
+    for (auto &msg : engine.received()) {
+        MaskProto::FrameInfo info;
+        if (msg.type != MaskProto::kFrame || !MaskProto::parseFrame(msg, info)) {
+            continue;
+        }
+        string data(info.data, info.size);
+        auto pos = data.find(kTag);
+        if (pos != string::npos) {
+            ret.push_back({ atoi(data.data() + pos + kTag.size()), info.keyFrame() });
+        }
+    }
+    return ret;
+}
+
+// 收到第一个 FRAME 后停 stall_ms 不读 socket（引擎卡住），之后照常打码
+// Stop reading the socket for stall_ms after the first FRAME (a stuck engine), then mask as usual
+FakeEngine::Script stallOnce(int stall_ms) {
+    auto stalled = make_shared<atomic<bool>>(false);
+    return [stalled, stall_ms](int fd, const MaskProto::Message &msg) {
+        if (msg.type == MaskProto::kFrame && !stalled->exchange(true)) {
+            sleepMS(stall_ms);
+        }
+        return echoMasked(fd, msg);
+    };
+}
+
+class DummySession : public Session {
+public:
+    using Session::Session;
+    void onRecv(const Buffer::Ptr &buf) override {}
+    void onError(const SockException &err) override {}
+    void onManager() override {}
+};
+
+// 回放源的事件：记下 seek / 倍速 / 暂停，结果可控 / Events of a playback source: records seek / speed / pause, results controllable
+class FakePlaybackEvent : public MediaSourceEvent {
+public:
+    explicit FakePlaybackEvent(EventPoller::Ptr poller) : _poller(std::move(poller)) {}
+    atomic<uint64_t> position { 0 };
+    atomic<bool> seek_ok { true };
+    atomic<bool> speed_ok { true };
+    atomic<float> last_speed { 0 };
+    atomic<int> pause_on { 0 };
+    atomic<int> pause_off { 0 };
+    atomic<bool> paused { false };
+
+    bool seekTo(MediaSource &sender, uint32_t stamp) override {
+        if (!seek_ok) {
+            return false;
+        }
+        position = stamp;
+        return true;
+    }
+    bool speed(MediaSource &sender, float speed) override {
+        last_speed = speed;
+        return speed_ok;
+    }
+    bool pause(MediaSource &sender, bool pause) override {
+        ++(pause ? pause_on : pause_off);
+        paused = pause;
+        return true;
+    }
+    EventPoller::Ptr getOwnerPoller(MediaSource &sender) override { return _poller; }
+
+private:
+    EventPoller::Ptr _poller;
+};
+
+// 源流的画面：每 gop 帧一个关键帧（SPS + PPS + IDR），其余是 P 帧；每帧带原始标记和序号（RAW-PICTURE#n#），
+// 再补 pad 字节
+// Source pictures: a key frame (SPS + PPS + IDR) every gop frames, P-frames between; each carries the raw marker and
+// its number (RAW-PICTURE#n#), then pad bytes
+struct SourceShape {
+    size_t pad = 0;
+    int gop = 1;
+};
+
+// 一路源流，每 40 毫秒一帧，画面见 SourceShape。app 为 replay 时按本机回放处理，时间戳跟着 seek 走
+// A source with a picture every 40 ms, see SourceShape. Under the replay app it is a local replay whose stamps follow seeks
+class TestSource {
+public:
+    TestSource(const string &app, const string &stream, bool with_events = false, SourceShape shape = SourceShape()) {
+        ProtocolOption option;
+        option.enable_hls = false;
+        option.enable_hls_fmp4 = false;
+        option.enable_mp4 = false;
+        option.enable_rtmp = false;
+        option.enable_ts = false;
+        option.enable_fmp4 = false;
+        option.auto_close = false;
+        // 时间戳原样保留（回放 seek 后的时间戳要跳到新位置）/ Stamps kept as is (a replay's stamps jump to the new position at a seek)
+        option.modify_stamp = ProtocolOption::kModifyStampOff;
+        _tuple = MediaTuple { DEFAULT_VHOST, app, stream, "" };
+        _muxer = make_shared<MultiMediaSourceMuxer>(_tuple, 0.0f, option);
+        _poller = _muxer->getOwnerPoller(MediaSource::NullMediaSource());
+        if (with_events) {
+            events = make_shared<FakePlaybackEvent>(_poller);
+            _muxer->setMediaListener(events);
+        }
+        auto muxer = _muxer;
+        _poller->sync([muxer]() {
+            muxer->addTrack(make_shared<H264Track>(kSps, kPps));
+            muxer->addTrackCompleted();
+        });
+        weak_ptr<MultiMediaSourceMuxer> weak_muxer = _muxer;
+        auto events = this->events;
+        auto bframes = _bframes;
+        auto dts = make_shared<uint64_t>(0);
+        auto seq = make_shared<uint32_t>(0);
+        _timer = _poller->doDelayTask(40, [weak_muxer, dts, events, bframes, seq, shape]() -> uint64_t {
+            auto muxer = weak_muxer.lock();
+            if (!muxer) {
+                return 0;
+            }
+            if (events) {
+                // 位置跟着 seek 走 / The position follows seeks
+                auto cur = events->position.load();
+                *dts = cur;
+                events->position.compare_exchange_strong(cur, cur + 40);
+            }
+            auto n = (*seq)++;
+            const bool key = n % shape.gop == 0;
+            auto picture = (key ? kRawIdr : kRawP) + "#" + to_string(n) + "#" + string(shape.pad, 'p');
+            vector<const string *> nals { &picture };
+            if (key) {
+                nals = { &kSps, &kPps, &picture };
+            }
+            for (auto *nal : nals) {
+                auto pts = *bframes ? *dts + 80 : *dts;
+                auto frame = Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), *dts, pts);
+                muxer->inputFrame(Frame::getCacheAbleFrame(frame));
+            }
+            if (!events) {
+                *dts += 40;
+            }
+            return 40;
+        });
+    }
+
+    ~TestSource() {
+        _timer->cancel();
+        auto muxer = std::move(_muxer);
+        _poller->sync([&muxer]() { muxer = nullptr; });
+    }
+
+    void setBFrames(bool on) { *_bframes = on; }
+    const MediaTuple &tuple() const { return _tuple; }
+    string maskedStream() const { return _tuple.stream + "/" + MaskRequest::parse("mask=true").tag(); }
+    MediaSource::Ptr find() const { return MediaSource::find(RTSP_SCHEMA, _tuple.vhost, _tuple.app, _tuple.stream, false); }
+
+    shared_ptr<FakePlaybackEvent> events;
+
+private:
+    MediaTuple _tuple;
+    MultiMediaSourceMuxer::Ptr _muxer;
+    EventPoller::Ptr _poller;
+    EventPoller::DelayTask::Ptr _timer;
+    shared_ptr<atomic<bool>> _bframes = make_shared<atomic<bool>>(false);
+};
+
+struct FindState {
+    atomic<bool> done { false };
+    MediaSource::Ptr result;
+};
+
+MediaSource::Ptr waitFound(const shared_ptr<FindState> &st) {
+    CHECK_TRUE(waitUntil([st]() { return st->done.load(); }, 12000));
+    return st->done ? st->result : nullptr;
+}
+
+// 回调可能在等待超时之后才到，状态放在共享对象里 / The callback may come after the wait timed out, so state lives in a shared object
+MediaSource::Ptr findMasked(const string &url, const Session::Ptr &session) {
+    auto st = make_shared<FindState>();
+    MediaSource::findAsync(MediaInfo(url), session, [st](const MediaSource::Ptr &src) {
+        st->result = src;
+        st->done = true;
+    });
+    return waitFound(st);
+}
+
+MediaSource::Ptr findMasked(const TestSource &source, const Session::Ptr &session) {
+    return findMasked("rtsp://127.0.0.1/" + source.tuple().app + "/" + source.tuple().stream + "?mask=true", session);
+}
+
+// 本机回放的源不走回放会话工厂，直接派生打码流 / A local replay source skips the replay session factory and is masked directly
+MediaSource::Ptr findMaskedPlayback(const TestSource &source, const Session::Ptr &session) {
+    if (!waitUntil([&]() { return source.find() != nullptr; }, 5000)) {
+        return nullptr;
+    }
+    auto st = make_shared<FindState>();
+    auto url = "rtsp://127.0.0.1/" + source.tuple().app + "/" + source.tuple().stream + "?mask=true";
+    MaskSource::findAsync(MediaInfo(url), MaskRequest::parse("mask=true"), source.find(), session, [st](const MediaSource::Ptr &src) {
+        st->result = src;
+        st->done = true;
+    });
+    return waitFound(st);
+}
+
+// 调用方先放掉自己持有的打码流：注册表只认还活着的流，测试手里的引用会让它一直可查
+// The caller drops its own reference first: the registry finds any source still alive, and the test's reference
+// would keep it findable
+bool maskedGone(const TestSource &source, int timeout_ms = 3000) {
+    return waitUntil([&]() {
+        return !MediaSource::find(RTSP_SCHEMA, DEFAULT_VHOST, source.tuple().app, source.maskedStream(), false);
+    }, timeout_ms);
+}
+
+struct CallResult {
+    atomic<bool> done { false };
+    bool ok = false;
+    string code;
+};
+
+shared_ptr<CallResult> acquire(const MediaSource::Ptr &masked, const EventPoller::Ptr &poller) {
+    auto res = make_shared<CallResult>();
+    auto acquired = MaskSource::acquire(*masked, poller, [res](bool ok, const string &code) {
+        res->ok = ok;
+        res->code = code;
+        res->done = true;
+    });
+    CHECK_TRUE(acquired == MaskSource::Acquire::kPending);
+    CHECK_TRUE(waitUntil([res]() { return res->done.load(); }, 5000));
+    return res;
+}
+
+shared_ptr<CallResult> requestSpeed(const MediaSource::Ptr &masked, const EventPoller::Ptr &poller, float speed, bool wait = true) {
+    auto res = make_shared<CallResult>();
+    CHECK_TRUE(MaskSource::requestSpeed(*masked, speed, poller, [res](bool ok, const string &reason) {
+        res->ok = ok;
+        res->code = reason;
+        res->done = true;
+    }));
+    if (wait) {
+        CHECK_TRUE(waitUntil([res]() { return res->done.load(); }, 5000));
+    }
+    return res;
+}
+
+// 打码流输出里的视频画面 / Video pictures in the masked output
+class OutputWatcher {
+public:
+    OutputWatcher(const MediaSource::Ptr &masked, const EventPoller::Ptr &poller) : _poller(poller) {
+        auto ring = masked->getMuxer()->getFrameRing();
+        auto st = _state;
+        poller->sync([&]() {
+            _reader = ring->attach(poller, false);
+            _reader->setReadCB([st](const Frame::Ptr &frame) {
+                if (frame->getTrackType() != TrackVideo || frame->configFrame()) {
+                    return;
+                }
+                string data(frame->data(), frame->size());
+                lock_guard<mutex> lck(st->mtx);
+                if (data.find("RAW-PICTURE") != string::npos) {
+                    ++st->raw;
+                }
+                if (data.find("MASKED-PICTURE") != string::npos) {
+                    ++st->masked;
+                    st->dts.push_back(frame->dts());
+                }
+            });
+        });
+    }
+    ~OutputWatcher() {
+        auto reader = std::move(_reader);
+        _poller->sync([&reader]() { reader = nullptr; });
+    }
+    int masked() const {
+        lock_guard<mutex> lck(_state->mtx);
+        return _state->masked;
+    }
+    int raw() const {
+        lock_guard<mutex> lck(_state->mtx);
+        return _state->raw;
+    }
+    vector<uint64_t> takeDts() {
+        lock_guard<mutex> lck(_state->mtx);
+        auto ret = std::move(_state->dts);
+        _state->dts.clear();
+        return ret;
+    }
+
+private:
+    struct State {
+        mutable mutex mtx;
+        int masked = 0;
+        int raw = 0;
+        vector<uint64_t> dts;
+    };
+    shared_ptr<State> _state = make_shared<State>();
+    EventPoller::Ptr _poller;
+    MultiMediaSourceMuxer::RingType::RingReader::Ptr _reader;
+};
+
+// MaskRequest：只有空值和明确的否定值不打码；参数越界的打码请求无效
+// MaskRequest: only empty and explicit negatives are unmasked; a masked request with out-of-range params is invalid
+void testParse() {
+    for (auto v : { "true", "1", "yes", "on", "TRUE", "%74rue" }) {
+        CHECK_TRUE(MaskRequest::parse(string("mask=") + v).enabled);
+    }
+    for (auto v : { "", "0", "false", "no", "off", "False" }) {
+        CHECK_TRUE(!MaskRequest::parse(string("mask=") + v).enabled);
+    }
+    CHECK_TRUE(!MaskRequest::parse("").enabled);
+    CHECK_TRUE(!MaskRequest::parse("fps=15").enabled);
+    CHECK_TRUE(MaskRequest::parse("mask=true&fps=15&speed_fps=10&res=720").valid);
+    for (auto bad : { "fps=-1", "fps=61", "fps=abc", "res=99999", "speed_fps=1000" }) {
+        CHECK_TRUE(!MaskRequest::parse(string("mask=true&") + bad).valid);
+    }
+    CHECK_TRUE(MaskRequest::stripParams("mask=true&fps=15&token=abc&res=720&x=1") == "token=abc&x=1");
+    CHECK_TRUE(MaskRequest::stripParams("mask=true") == "");
+    // 键名不区分大小写，与 parse 一致（否则去不掉，打码请求会无限递归）/ Keys are case-insensitive, as in parse (or the
+    // masked request would recurse forever)
+    CHECK_TRUE(MaskRequest::stripParams("Mask=1&FPS=10&a=b") == "a=b");
+}
+
+// 线上格式：按 edge-mask 的 src/ipc/protocol.h 写出的固定字节 / Wire format: fixed bytes written from edge-mask's src/ipc/protocol.h
+void testProtocol() {
+    auto open = MaskProto::encode(MaskProto::kOpen, "{}");
+    const string golden_open = string("\x45\x4d\x01\x01\x02\x00\x00\x00{}", 10);
+    CHECK_TRUE(open == golden_open);
+    auto frame = MaskProto::encodeFrame(MaskProto::kFrame, 7, true, -5, "ab", 2);
+    const string golden_frame = string("\x45\x4d\x01\x10\x12\x00\x00\x00"
+                                       "\x07\x00\x00\x00\x01\x00\x00\x00"
+                                       "\xfb\xff\xff\xff\xff\xff\xff\xff"
+                                       "ab", 26);
+    CHECK_TRUE(frame == golden_frame);
+
+    // 一个字节一个字节地喂、多条消息拼在一起，按顺序解出 / Fed one byte at a time and concatenated, decoded in order
+    vector<MaskProto::Message> got;
+    MaskProto::Decoder decoder([&](const MaskProto::Message &msg) { got.push_back(msg); });
+    auto stream = open + frame + MaskProto::encode(MaskProto::kClose, "");
+    for (auto c : stream) {
+        CHECK_TRUE(decoder.input(&c, 1));
+    }
+    CHECK_TRUE(got.size() == 3 && got[0].type == MaskProto::kOpen && got[1].type == MaskProto::kFrame && got[2].type == MaskProto::kClose);
+    if (got.size() == 3) {
+        MaskProto::FrameInfo info;
+        CHECK_TRUE(MaskProto::parseFrame(got[1], info) && info.epoch == 7 && info.keyFrame() && info.pts_us == -5);
+        CHECK_TRUE(info.size == 2 && string(info.data, info.size) == "ab");
+    }
+    got.clear();
+    CHECK_TRUE(decoder.input(stream.data(), stream.size()) && got.size() == 3);
+
+    auto expectFail = [](const string &bytes, const char *why) {
+        MaskProto::Decoder d([](const MaskProto::Message &) {});
+        CHECK_TRUE(!d.input(bytes.data(), bytes.size()));
+        CHECK_TRUE(d.lastError().find(why) != string::npos);
+    };
+    expectFail(string(16, '\xff'), "magic");
+    expectFail(string("\x45\x4d\x02\x01\x00\x00\x00\x00", 8), "version");
+    expectFail(string("\x45\x4d\x01\x02\x01\x00\x00\x01", 8), "limit");
+    expectFail(string("\x45\x4d\x01\x11\x02\x00\x00\x00xx", 10), "shorter");
+    // 正好上限的长度不算错（只是还没收完）/ A length right at the limit is fine (just not complete yet)
+    auto at_limit = string("\x45\x4d\x01\x02", 4);
+    for (int i = 0; i < 4; ++i) {
+        at_limit.push_back((char)((MaskProto::kMaxPayload >> (8 * i)) & 0xff));
+    }
+    MaskProto::Decoder d([](const MaskProto::Message &) {});
+    CHECK_TRUE(d.input(at_limit.data(), at_limit.size()));
+}
+
+// 外接回放的时间窗口和 PLAY Range / The external playback window and PLAY Range
+void testExtPlaybackWindow() {
+    mINI opts;
+    CHECK_TRUE(!ExtPlaybackWindow::parse(opts).valid());
+    opts["ext_playback_begin"] = "1700000100";
+    opts["ext_playback_origin"] = "1700000000";
+    opts["ext_playback_end"] = "1700000200";
+    auto w = ExtPlaybackWindow::parse(opts);
+    CHECK_TRUE(w.valid() && w.origin_ms == 1700000000000ULL && w.begin_ms == 1700000100000ULL && w.clock);
+    CHECK_TRUE(w.playRange(100000) == "clock=20231114T221500Z-20231114T221640Z");
+    opts["ext_playback_range"] = "npt";
+    w = ExtPlaybackWindow::parse(opts);
+    CHECK_TRUE(!w.clock && w.playRange(130000) == "npt=30.00-" && w.playRange(0) == "npt=0.00-");
+    // 起点晚于 begin 时按 begin / An origin after begin falls back to begin
+    opts["ext_playback_origin"] = "1700000500";
+    CHECK_TRUE(ExtPlaybackWindow::parse(opts).origin_ms == 1700000100000ULL);
+}
+
+// 外接回放的控制队列和位置：一次一个请求，排队只留最新的控制和倍速，回复后先控制再倍速；位置随 PLAY、暂停、倍速变化
+// External playback control queue and position: one request at a time, only the latest control and speed queue, after
+// an answer the control goes before the speed; the position follows PLAY, pause and speed changes
+void testExtPlaybackControl() {
+    using Op = ExtPlaybackControl::Op;
+    using Reply = ExtPlaybackControl::Reply;
+    mINI opts;
+    opts["ext_playback_begin"] = "1700000100";
+    opts["ext_playback_origin"] = "1700000000";
+    ExtPlaybackControl ctl;
+    ctl.reset(ExtPlaybackWindow::parse(opts));
+    ExtPlaybackControl::Request req;
+
+    // 第一个 PLAY 从注册的起点开始，回复前位置不走 / The first PLAY starts at the registered begin; no progress before its answer
+    auto first = ctl.start();
+    CHECK_TRUE(first.op == Op::kPlay && first.pos_ms == 100000);
+    CHECK_TRUE(ctl.position(1000) == 100000);
+    // 等回复时：seek 排队、后来的 seek 顶掉它，倍速单独排队 / While waiting: a seek queues, a later seek replaces it, speed queues apart
+    CHECK_TRUE(!ctl.seek(5000, 1000, req));
+    CHECK_TRUE(!ctl.seek(7000, 1000, req));
+    CHECK_TRUE(!ctl.speed(2.0f, 1000, req));
+    CHECK_TRUE(ctl.onReply(true, 2000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(3000) == 101000);
+    // 回复后先发最新的 seek，倍速等它的回复 / After the answer the latest seek goes first, the speed waits for its answer
+    CHECK_TRUE(ctl.takeNext(3000, req) && req.op == Op::kSeek && req.pos_ms == 7000);
+    CHECK_TRUE(!ctl.takeNext(3000, req));
+    CHECK_TRUE(ctl.onReply(true, 3000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(4000) == 8000);
+    CHECK_TRUE(ctl.takeNext(4000, req) && req.op == Op::kSpeed && req.speed == 2.0f);
+    // 倍速回复前位置还按 1 倍走，回复后按 2 倍 / 1x until the speed is answered, 2x after
+    CHECK_TRUE(ctl.position(5000) == 9000);
+    CHECK_TRUE(ctl.onReply(true, 5000) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(5000, req));
+    CHECK_TRUE(ctl.position(6000) == 11000);
+
+    // 暂停：回复后位置停住；恢复从停住的位置继续 / Pause: the position stops once answered; resume goes on from there
+    CHECK_TRUE(ctl.pause(6000, req) && req.op == Op::kPause && ctl.paused());
+    CHECK_TRUE(ctl.onReply(true, 6500) == Reply::kDone);
+    CHECK_TRUE(ctl.position(9000) == 12000);
+    CHECK_TRUE(ctl.resume(9000, req) && req.op == Op::kSeek && req.pos_ms == 12000 && !ctl.paused());
+    CHECK_TRUE(ctl.onReply(true, 9000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(10000) == 14000);
+    // 没暂停过的恢复什么都不发 / A resume while not paused sends nothing
+    CHECK_TRUE(!ctl.resume(10000, req) && !ctl.inflight());
+
+    // 排队的恢复按发出时的位置（暂停期间不走）/ A queued resume uses the position when it goes out (still while paused)
+    CHECK_TRUE(ctl.pause(10000, req));
+    CHECK_TRUE(!ctl.resume(10000, req));
+    CHECK_TRUE(ctl.onReply(true, 10000) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(20000, req) && req.op == Op::kSeek && req.pos_ms == 14000);
+    CHECK_TRUE(ctl.onReply(true, 20000) == Reply::kDone);
+
+    // 暂停失败不算控制失败，位置照走 / A failed pause is not a failed control, the position keeps going
+    CHECK_TRUE(ctl.pause(21000, req));
+    CHECK_TRUE(ctl.onReply(false, 21000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(22000) == 18000);
+
+    // seek 失败：控制失败，清空排队 / A failed seek: the control fails and the queue is cleared
+    CHECK_TRUE(ctl.seek(30000, 22000, req));
+    CHECK_TRUE(!ctl.speed(4.0f, 22000, req));
+    CHECK_TRUE(ctl.onReply(false, 22000) == Reply::kFailed);
+    CHECK_TRUE(!ctl.takeNext(22000, req) && !ctl.inflight());
+    // 倍速失败同样结束；第一个 PLAY 失败按普通拉流失败处理 / A failed speed ends it too; a failed first PLAY is an ordinary pull failure
+    CHECK_TRUE(ctl.speed(4.0f, 23000, req));
+    CHECK_TRUE(ctl.onReply(false, 23000) == Reply::kFailed);
+    ctl.reset(ExtPlaybackWindow::parse(opts));
+    ctl.start();
+    CHECK_TRUE(ctl.onReply(false, 0) == Reply::kDone);
+    // 请求超时：清空排队 / A request timing out clears the queue
+    CHECK_TRUE(ctl.seek(1000, 0, req));
+    CHECK_TRUE(!ctl.seek(2000, 0, req));
+    ctl.abort();
+    CHECK_TRUE(!ctl.takeNext(0, req));
+}
+
+// 回放的会话 NPT：以窗口起点为原点，窗口起点早于第一个分片也对；早于窗口起点为 0；偏移超过 uint32 按上限
+// Replay session NPT: relative to the window begin, also when the window begins before the first segment; 0 before
+// the window begin; offsets past uint32 are clamped
+void testReplaySessionNpt() {
+    // 第一个分片 10:00:10 开始，窗口 10:00:00 开始 / The first segment starts at 10:00:10, the window at 10:00:00
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000010000ULL, 1700000000000ULL, 0) == 10000);
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000010000ULL, 1700000000000ULL, 5000) == 15000);
+    // 窗口从第一个分片中间开始 / The window begins inside the first segment
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000000000ULL, 1700000030000ULL, 40000) == 10000);
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000000000ULL, 1700000030000ULL, 20000) == 0);
+    CHECK_TRUE(RtspReplayReader::sessionNpt(1700000000000ULL, 1700000030000ULL, 1ULL << 40) == 0xFFFFFFFFULL - 30000);
+}
+
+// RtspMuxer 跟随时间戳的 NTP：所有 track 共用第一个包的时间戳作起点，早于起点的包 NTP 也早；resetTracks 后重新取起点
+// RtspMuxer NTP following stamps: all tracks share the first packet's stamp as the origin, a packet before it gets an
+// earlier NTP; resetTracks takes a new origin
+void testRtspMuxerNtp() {
+    struct Packet {
+        TrackType type;
+        uint64_t stamp_ms;
+        uint64_t ntp_ms;
+    };
+    RtspMuxer muxer;
+    muxer.setNtpFollowStamp(true);
+    vector<Packet> out;
+    muxer.getRtpRing()->setDelegate(make_shared<RingDelegateHelper>([&](RtpPacket::Ptr rtp, bool) {
+        out.push_back({ rtp->type, (uint64_t)rtp->getStamp() * 1000 / rtp->sample_rate, rtp->ntp_stamp });
+    }));
+    auto addTracks = [&]() {
+        muxer.addTrack(make_shared<H264Track>(kSps, kPps));
+        muxer.addTrack(make_shared<G711Track>(CodecG711A, 8000, 1, 16));
+        muxer.addTrackCompleted();
+    };
+    auto video = [&](uint64_t dts) {
+        for (auto *nal : { &kSps, &kPps, &kRawIdr }) {
+            muxer.inputFrame(Frame::getCacheAbleFrame(Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), dts, dts)));
+        }
+    };
+    auto audio = [&](uint64_t dts) {
+        auto frame = FrameImp::create();
+        frame->_codec_id = CodecG711A;
+        static const string pcm(160, '\xd5');
+        frame->_buffer.assign(pcm.data(), pcm.size());
+        frame->_dts = dts;
+        muxer.inputFrame(frame);
+    };
+    // NTP 和时间戳的差在所有包上都一样，且有早于第一个包的音频 / The NTP minus the stamp is the same on every packet, and
+    // some audio is earlier than the first packet
+    auto check = [&](size_t from) {
+        CHECK_TRUE(out.size() > from + 2);
+        if (out.size() <= from + 2) {
+            return;
+        }
+        auto &first = out[from];
+        bool earlier = false;
+        for (size_t i = from; i < out.size(); ++i) {
+            CHECK_TRUE((int64_t)out[i].ntp_ms - (int64_t)out[i].stamp_ms == (int64_t)first.ntp_ms - (int64_t)first.stamp_ms);
+            if (out[i].stamp_ms < first.stamp_ms) {
+                earlier = true;
+                CHECK_TRUE(out[i].type == TrackAudio && out[i].ntp_ms < first.ntp_ms);
+            }
+        }
+        CHECK_TRUE(earlier);
+    };
+    addTracks();
+    // 视频先出（第二个视频帧把第一个推出来），之后到的音频时间戳更早 / Video goes out first (the second video frame
+    // pushes out the first), the audio after it has earlier stamps
+    video(1000);
+    video(1040);
+    audio(900);
+    audio(920);
+    video(1080);
+    CHECK_TRUE(!out.empty() && out[0].type == TrackVideo);
+    check(0);
+    auto first_ntp = out.empty() ? 0 : out[0].ntp_ms;
+
+    // resetTracks 后第一个包重新落在起点上 / After resetTracks the first packet lands on the origin again
+    muxer.resetTracks();
+    auto from = out.size();
+    addTracks();
+    video(50000);
+    video(50040);
+    audio(49900);
+    audio(49920);
+    video(50080);
+    CHECK_TRUE(out.size() > from && out[from].type == TrackVideo && out[from].ntp_ms == first_ntp);
+    check(from);
+}
+
+// MaskEngineClient：每种失败都恰好报告一次，回调总是异步 / MaskEngineClient: every failure is reported exactly once, always asynchronously
+void testClient(const EventPoller::Ptr &poller, const string &path) {
+    struct OpenState {
+        atomic<int> calls { 0 };
+        MaskEngineClient::OpenResult result;
+    };
+    auto openWith = [&](const string &sock_path, int timeout_ms, MaskEngineClient::Ptr &client) {
+        auto st = make_shared<OpenState>();
+        bool called_inside_open = false;
+        poller->sync([&]() {
+            client = make_shared<MaskEngineClient>(poller);
+            client->open(sock_path, Json::Value(), timeout_ms, [st](const MaskEngineClient::OpenResult &r) {
+                st->result = r;
+                ++st->calls;
+            });
+            called_inside_open = st->calls > 0;
+        });
+        CHECK_TRUE(!called_inside_open);
+        waitUntil([st]() { return st->calls.load() > 0; }, timeout_ms + 3000);
+        sleepMS(50);
+        CHECK_TRUE(st->calls == 1);
+        return st;
+    };
+    auto release = [&](MaskEngineClient::Ptr &client) { poller->sync([&]() { client = nullptr; }); };
+
+    {
+        // 没有 edge-mask / No edge-mask listening
+        MaskEngineClient::Ptr client;
+        auto st = openWith(path + ".none", 1000, client);
+        CHECK_TRUE(!st->result.ok && st->result.code == "engine-unavailable");
+        release(client);
+    }
+    {
+        // 资源占满 / Busy
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+            writeAll(fd, MaskProto::encode(MaskProto::kBusy, "{\"reason\":\"busy\",\"detail\":\"K full\"}"));
+            return false;
+        });
+        MaskEngineClient::Ptr client;
+        auto st = openWith(path, 1000, client);
+        CHECK_TRUE(!st->result.ok && st->result.code == "busy");
+        release(client);
+    }
+    {
+        // 一直不回 OPEN_ACK / OPEN_ACK never comes
+        FakeEngine engine(path, [](int, const MaskProto::Message &) { return true; });
+        MaskEngineClient::Ptr client;
+        auto st = openWith(path, 300, client);
+        CHECK_TRUE(!st->result.ok && st->result.code == "timeout");
+        release(client);
+    }
+    {
+        // 回了格式错误的数据，原因写在 message 里 / Malformed bytes, the cause in the message
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &) {
+            writeAll(fd, string(16, '\xff'));
+            return true;
+        });
+        MaskEngineClient::Ptr client;
+        auto st = openWith(path, 1000, client);
+        CHECK_TRUE(!st->result.ok && st->result.code == "protocol" && st->result.message.find("magic") != string::npos);
+        release(client);
+    }
+    {
+        // OPEN_ACK 之后：一次只发一个 SPEED，后来的按 pending 失败；SPEED 一直没回复时它按失败回复，会话失败（onError）
+        // After OPEN_ACK: one SPEED at a time, a later one fails with pending; a SPEED never answered fails and the
+        // session fails (onError)
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+            return msg.type == MaskProto::kOpen ? answerOpen(fd) : true;
+        });
+        MaskEngineClient::Ptr client;
+        auto st = openWith(path, 1000, client);
+        CHECK_TRUE(st->result.ok);
+        struct SpeedState {
+            atomic<int> errors { 0 };
+            atomic<int> first_calls { 0 };
+            atomic<int> second_calls { 0 };
+            string first_reason;
+            string second_reason;
+        };
+        auto ss = make_shared<SpeedState>();
+        poller->sync([&]() {
+            client->setOnError([ss](const string &) { ++ss->errors; });
+            client->requestSpeed(2.0f, 1, 300, [ss](bool ok, const string &reason) {
+                ss->first_reason = ok ? "ok" : reason;
+                ++ss->first_calls;
+            });
+            client->requestSpeed(4.0f, 2, 300, [ss](bool ok, const string &reason) {
+                ss->second_reason = ok ? "ok" : reason;
+                ++ss->second_calls;
+            });
+        });
+        waitUntil([ss]() { return ss->errors.load() > 0; }, 3000);
+        sleepMS(50);
+        CHECK_TRUE(ss->second_calls == 1 && ss->second_reason == "pending");
+        CHECK_TRUE(ss->first_calls == 1 && ss->first_reason.find("timeout") == 0);
+        CHECK_TRUE(ss->errors == 1);
+        release(client);
+    }
+    {
+        // SPEED_ACK 按顺序对应：先拒绝再接受，各自回到各自的请求；格式错误的 SPEED_ACK 让会话失败
+        // SPEED_ACKs match by order: a refusal then an acceptance each reach their own request; a malformed SPEED_ACK
+        // fails the session
+        auto speeds = make_shared<atomic<int>>(0);
+        FakeEngine engine(path, [speeds](int fd, const MaskProto::Message &msg) {
+            if (msg.type == MaskProto::kOpen) {
+                return answerOpen(fd);
+            }
+            if (msg.type == MaskProto::kSpeed) {
+                switch ((*speeds)++) {
+                    case 0: return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "{\"ok\":false,\"reason\":\"busy\",\"detail\":\"no room\"}"));
+                    case 1: return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "{\"ok\":true}"));
+                    default: return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "not json"));
+                }
+            }
+            return true;
+        });
+        MaskEngineClient::Ptr client;
+        auto st = openWith(path, 1000, client);
+        CHECK_TRUE(st->result.ok);
+        auto errors = make_shared<atomic<int>>(0);
+        poller->sync([&]() { client->setOnError([errors](const string &) { ++*errors; }); });
+        for (int i = 0; i < 3; ++i) {
+            auto res = make_shared<CallResult>();
+            poller->sync([&]() {
+                client->requestSpeed(2.0f + i, i + 1, 2000, [res](bool ok, const string &reason) {
+                    res->ok = ok;
+                    res->code = reason;
+                    res->done = true;
+                });
+            });
+            CHECK_TRUE(waitUntil([res]() { return res->done.load(); }, 3000));
+            if (i == 0) {
+                CHECK_TRUE(!res->ok && res->code == "busy no room");
+            } else if (i == 1) {
+                CHECK_TRUE(res->ok);
+            } else {
+                CHECK_TRUE(!res->ok && res->code.find("protocol") == 0);
+            }
+        }
+        CHECK_TRUE(waitUntil([errors]() { return errors->load() == 1; }, 2000));
+        release(client);
+    }
+}
+
+// MediaSink 的音频时间戳规则 / MediaSink's audio stamp rules
+class TestSink : public MediaSink {
+public:
+    atomic<bool> all_ready { false };
+    bool onTrackReady(const Track::Ptr &track) override { return true; }
+    void onAllTrackReady() override { all_ready = true; }
+    bool onTrackFrame(const Frame::Ptr &frame) override { return true; }
+};
+
+void testMediaSinkAudio() {
+    auto audioFrame = [](uint64_t dts) {
+        auto frame = FrameImp::create();
+        frame->_codec_id = CodecG711A;
+        static const string pcm(160, '\xd5');
+        frame->_buffer.assign(pcm.data(), pcm.size());
+        frame->_dts = dts;
+        return frame;
+    };
+    auto videoFrames = [](TestSink &sink, uint64_t dts) {
+        for (auto *nal : { &kSps, &kPps, &kRawIdr }) {
+            sink.inputFrame(Frame::getCacheAbleFrame(Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), dts, dts)));
+        }
+    };
+    // 第 i 帧音频的时间戳由 audio_dts 给出；返回就绪时的 track 数（0 表示没就绪）
+    // audio_dts gives the stamp of audio frame i; returns the tracks when ready (0: not ready)
+    auto runWith = [&](bool with_video, const function<uint64_t(int)> &audio_dts, int frames, int interval_ms) -> size_t {
+        TestSink sink;
+        if (with_video) {
+            sink.addTrack(make_shared<H264Track>(kSps, kPps));
+        }
+        sink.addTrack(make_shared<G711Track>(CodecG711A, 8000, 1, 16));
+        sink.addTrackCompleted();
+        for (int i = 0; i < frames; ++i) {
+            if (with_video) {
+                videoFrames(sink, i * 20);
+            }
+            sink.inputFrame(audioFrame(audio_dts(i)));
+            sleepMS(interval_ms);
+        }
+        return sink.all_ready ? sink.getTracks(false).size() : 0;
+    };
+    auto run = [&](bool with_video, bool frozen, int frames, int interval_ms) -> size_t {
+        return runWith(with_video, [frozen](int i) -> uint64_t { return frozen ? 0 : i * 20; }, frames, interval_ms);
+    };
+    // 正常音频：音视频一起就绪 / Normal audio: ready with video
+    CHECK_TRUE(run(true, false, 5, 10) == 2);
+    // 有视频、音频时间戳不动：超过 10 帧且 500 毫秒后丢掉音频，只剩视频 / With video and frozen audio: dropped after 10 frames and 500 ms
+    CHECK_TRUE(run(true, true, 40, 20) == 1);
+    // 还没到阈值：不丢、也不就绪 / Below the thresholds: neither dropped nor ready
+    CHECK_TRUE(run(true, true, 5, 10) == 0);
+    // 开头时间戳不动、在阈值前开始前进（15 帧、约 300 毫秒，帧数够了时间还不够）：保留，音视频一起就绪
+    // Frozen at first, advancing before the thresholds (15 frames in about 300 ms: enough frames, not enough time):
+    // kept, ready with video
+    CHECK_TRUE(runWith(true, [](int i) -> uint64_t { return i < 15 ? 0 : (i - 14) * 20; }, 25, 20) == 2);
+    // 纯音频、时间戳不动：保留并就绪 / Audio only with frozen stamps: kept and ready
+    CHECK_TRUE(run(false, true, 3, 10) == 1);
+    // 关闭 dropFrozenAudio：按原来的方式处理 / dropFrozenAudio off: handled as before
+    setConfig(General::kDropFrozenAudio, "0");
+    CHECK_TRUE(run(true, true, 5, 10) == 2);
+    setConfig(General::kDropFrozenAudio, "1");
+}
+
+// 打码流：打码开关、参数、协议的拒绝；引擎拒绝、出错、不出帧都关闭打码流；画面只来自引擎；回收；冒名
+// Masked streams: refusals by switch, params and protocol; an engine refusal, error or silence closes the masked stream;
+// pictures from the engine only; reclaim; name squatting
+void testMaskSource(const EventPoller::Ptr &poller, const string &path) {
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+
+    {
+        // 打码开关关闭、非 RTSP、参数越界：不给原始流，也不连引擎 / Masking off, not RTSP, params out of range: never the raw stream, no engine
+        FakeEngine engine(path, echoMasked);
+        setConfig(Mask::kSocketPath, path);
+        TestSource live("live", "off");
+        setConfig(Mask::kEnable, "0");
+        CHECK_TRUE(!findMasked(live, session));
+        setConfig(Mask::kEnable, "1");
+        CHECK_TRUE(!findMasked("rtmp://127.0.0.1/live/off?mask=true", session));
+        CHECK_TRUE(!findMasked("rtsp://127.0.0.1/live/off?mask=true&fps=1000", session));
+        // 大写的参数名同样是打码请求，不能卡死或递归 / Upper-case keys are masked requests too, with no hang or recursion
+        CHECK_TRUE(findMasked("rtsp://127.0.0.1/live/off?MASK=true", session) != nullptr);
+        CHECK_TRUE(engine.count(MaskProto::kOpen) == 0);
+    }
+    {
+        // 没有 edge-mask：PLAY 前的 acquire 失败，打码流关闭 / No edge-mask: acquire fails and the masked stream closes
+        setConfig(Mask::kSocketPath, path + ".none");
+        TestSource live("live", "none");
+        auto masked = findMasked(live, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            auto res = acquire(masked, poller);
+            CHECK_TRUE(!res->ok && res->code == "engine-unavailable");
+            // 已关闭的打码流再 acquire：不可用（RtspSession 回 503）/ Acquire on the closed masked stream: unavailable (503)
+            CHECK_TRUE(waitUntil([&]() { return MaskSource::acquire(*masked, poller, [](bool, const string &) {}) == MaskSource::Acquire::kUnavailable; }, 2000));
+            masked = nullptr;
+            CHECK_TRUE(maskedGone(live));
+        }
+    }
+    setConfig(Mask::kSocketPath, path);
+    {
+        // 资源占满：acquire 返回 busy（RtspSession 回 453），打码流关闭 / Busy: acquire says busy (453) and the stream closes
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &) {
+            writeAll(fd, MaskProto::encode(MaskProto::kBusy, "{\"reason\":\"busy\"}"));
+            return false;
+        });
+        TestSource live("live", "busy");
+        auto masked = findMasked(live, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            auto res = acquire(masked, poller);
+            CHECK_TRUE(!res->ok && res->code == "busy");
+            masked = nullptr;
+            CHECK_TRUE(maskedGone(live));
+        }
+    }
+    {
+        // 正常打码：视频送进引擎，打码流只出引擎的画面；引擎随后出错，打码流关闭，并释放引擎会话
+        // Normal masking: video goes to the engine and the masked stream carries engine pictures only; then the
+        // engine fails, the masked stream closes and the engine session is released
+        auto fail_now = make_shared<atomic<bool>>(false);
+        FakeEngine engine(path, [fail_now](int fd, const MaskProto::Message &msg) {
+            if (*fail_now && msg.type == MaskProto::kFrame) {
+                writeAll(fd, MaskProto::encode(MaskProto::kError, "{\"reason\":\"internal\",\"detail\":\"test\"}"));
+                return false;
+            }
+            return echoMasked(fd, msg);
+        });
+        TestSource live("live", "echo");
+        auto masked = findMasked(live, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            unique_ptr<OutputWatcher> out(new OutputWatcher(masked, poller));
+            auto res = acquire(masked, poller);
+            CHECK_TRUE(res->ok);
+            CHECK_TRUE(waitUntil([&]() { return out->masked() >= 10; }, 5000));
+            CHECK_TRUE(out->raw() == 0);
+            bool engine_got_raw = false;
+            for (auto &msg : engine.received()) {
+                engine_got_raw = engine_got_raw || (msg.type == MaskProto::kFrame && msg.payload.find("RAW-PICTURE") != string::npos);
+            }
+            CHECK_TRUE(engine_got_raw);
+            masked = nullptr;
+            *fail_now = true;
+            CHECK_TRUE(maskedGone(live));
+            CHECK_TRUE(out->raw() == 0);
+            CHECK_TRUE(waitUntil([&]() { return engine.disconnects() >= 1; }, 3000));
+        }
+    }
+    {
+        // 引擎收帧但一直不出帧：超过 stallTimeoutMS 关闭打码流，并向引擎发 CLOSE
+        // The engine takes frames but never outputs: closed after stallTimeoutMS, with CLOSE sent to the engine
+        setConfig(Mask::kStallTimeoutMS, "1500");
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) { return msg.type == MaskProto::kOpen ? answerOpen(fd) : true; });
+        TestSource live("live", "stall");
+        auto masked = findMasked(live, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            auto res = acquire(masked, poller);
+            CHECK_TRUE(res->ok);
+            CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFrame) > 0; }, 3000));
+            masked = nullptr;
+            // 刚送帧时还没超时 / Not timed out right after the first frames
+            CHECK_TRUE(MediaSource::find(RTSP_SCHEMA, DEFAULT_VHOST, "live", live.maskedStream(), false) != nullptr);
+            CHECK_TRUE(maskedGone(live, 6000));
+            CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kClose) == 1; }, 3000));
+        }
+        setConfig(Mask::kStallTimeoutMS, "10000");
+    }
+    {
+        // 回收：DESCRIBE 后一直没人 PLAY；最后一个观看者离开；离开后马上又来（seek 重建读游标）不回收
+        // Reclaim: never played after DESCRIBE; the last viewer left; a viewer back right away (a seek re-attaching) keeps it
+        FakeEngine engine(path, echoMasked);
+        setConfig(Mask::kPlayWaitSec, "1");
+        {
+            TestSource live("live", "unplayed");
+            auto masked = findMasked(live, session);
+            CHECK_TRUE(masked != nullptr);
+            masked = nullptr;
+            CHECK_TRUE(maskedGone(live, 3000));
+        }
+        setConfig(Mask::kPlayWaitSec, "60");
+        TestSource live("live", "viewer");
+        auto masked = dynamic_pointer_cast<RtspMediaSource>(findMasked(live, session));
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            auto attach = [&]() {
+                RtspMediaSource::RingType::RingReader::Ptr reader;
+                poller->sync([&]() { reader = masked->getRing()->attach(poller, true); });
+                return reader;
+            };
+            auto detach = [&](RtspMediaSource::RingType::RingReader::Ptr &reader) { poller->sync([&]() { reader = nullptr; }); };
+            auto reader = attach();
+            sleepMS(300);
+            detach(reader);
+            sleepMS(100);
+            reader = attach();
+            sleepMS(1200);
+            CHECK_TRUE(MediaSource::find(RTSP_SCHEMA, DEFAULT_VHOST, "live", live.maskedStream(), false) != nullptr);
+            detach(reader);
+            masked = nullptr;
+            CHECK_TRUE(maskedGone(live, 2000));
+        }
+    }
+    {
+        // 冒名：别的流先占了打码流的名字，打码请求一律失败，绝不给它 / Squatting: another stream holds the masked name first;
+        // masked requests fail and never get it
+        FakeEngine engine(path, echoMasked);
+        TestSource live("live", "squat");
+        TestSource squatter("live", live.maskedStream());
+        CHECK_TRUE(waitUntil([&]() { return squatter.find() != nullptr; }, 3000));
+        CHECK_TRUE(!findMasked(live, session));
+        auto squat_src = squatter.find();
+        CHECK_TRUE(squat_src && MaskSource::acquire(*squat_src, poller, [](bool, const string &) {}) == MaskSource::Acquire::kUnavailable);
+        CHECK_TRUE(engine.count(MaskProto::kOpen) == 0);
+    }
+}
+
+// 直播积压：引擎卡住、待发消息超过 maxPendingFrames 时丢帧，恢复后从关键帧接着送；打码流只出引擎画面
+// Live backlog: with the engine stuck and pending messages over maxPendingFrames, frames are dropped and sending goes
+// on from a key frame afterwards; the masked stream carries engine pictures only
+void testLiveBacklog(const EventPoller::Ptr &poller, const string &path) {
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+    setConfig(Mask::kMaxPendingFrames, "2");
+    {
+        FakeEngine engine(path, stallOnce(1500));
+        SourceShape shape;
+        shape.pad = 256 * 1024;
+        shape.gop = 5;
+        TestSource live("live", "backlog", false, shape);
+        auto masked = findMasked(live, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            OutputWatcher out(masked, poller);
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            CHECK_TRUE(waitUntil([&]() { return sentPictures(engine).size() >= 30; }, 15000));
+            auto sent = sentPictures(engine);
+            CHECK_TRUE(!sent.empty() && sent.front().key);
+            bool gap = false;
+            for (size_t i = 1; i < sent.size(); ++i) {
+                if (sent[i].seq != sent[i - 1].seq + 1) {
+                    gap = true;
+                    // 丢帧之后送的第一帧一定是关键帧 / The first frame sent after a drop is always a key frame
+                    CHECK_TRUE(sent[i].key);
+                }
+            }
+            CHECK_TRUE(gap);
+            auto masked_before = out.masked();
+            CHECK_TRUE(waitUntil([&]() { return out.masked() > masked_before + 5; }, 5000));
+            CHECK_TRUE(out.raw() == 0);
+        }
+    }
+    setConfig(Mask::kMaxPendingFrames, "60");
+}
+
+uint32_t lastFrameEpoch(FakeEngine &engine) {
+    auto msgs = engine.received();
+    for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
+        if (it->type == MaskProto::kFrame) {
+            return frameEpoch(*it);
+        }
+    }
+    return (uint32_t)-1;
+}
+
+// 本机回放打码流：seek、倍速、B 帧 / Masked local replays: seek, speed, B-frames
+void testMaskedPlayback(const EventPoller::Ptr &poller, const string &path) {
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+    GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+    {
+        auto speed_mode = make_shared<atomic<int>>(0); // 0 接受 / accept, 1 资源不够 / busy, 2 晚回 / late
+        FakeEngine engine(path, [speed_mode](int fd, const MaskProto::Message &msg) {
+            if (msg.type == MaskProto::kSpeed) {
+                if (*speed_mode == 1) {
+                    return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "{\"ok\":false,\"reason\":\"busy\",\"detail\":\"no room\"}"));
+                }
+                if (*speed_mode == 2) {
+                    sleepMS(500);
+                }
+            }
+            return echoMasked(fd, msg);
+        });
+        TestSource replay(replay_app, "dev1/ch1/main/sid_aaaa", true);
+        auto masked = findMaskedPlayback(replay, session);
+        CHECK_TRUE(masked != nullptr);
+        if (!masked) {
+            return;
+        }
+        CHECK_TRUE(MaskSource::isPlayback(*masked) && !MaskSource::isExtPlayback(*masked));
+        OutputWatcher out(masked, poller);
+        CHECK_TRUE(acquire(masked, poller)->ok);
+        CHECK_TRUE(waitUntil([&]() { return out.masked() >= 5; }, 5000));
+
+        // seek：引擎收到新 epoch 的 FLUSH，之后的输出都在新位置 / seek: the engine gets FLUSH of the new epoch and the
+        // output stays at the new position afterwards
+        CHECK_TRUE(masked->seekTo(60000));
+        CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFlush) == 1; }, 2000));
+        sleepMS(500);
+        out.takeDts();
+        sleepMS(800);
+        auto dts = out.takeDts();
+        CHECK_TRUE(!dts.empty());
+        for (auto d : dts) {
+            CHECK_TRUE(d >= 59000);
+        }
+        CHECK_TRUE(out.raw() == 0);
+
+        // 倍速：引擎资源不够时保持原 epoch / speed: refused by the engine, the epoch stays
+        *speed_mode = 1;
+        auto refused = requestSpeed(masked, poller, 2.0f);
+        CHECK_TRUE(!refused->ok && refused->code.find(MaskProto::kReasonBusy) == 0);
+        sleepMS(200);
+        auto frames_before = engine.count(MaskProto::kFrame);
+        CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFrame) > frames_before + 3; }, 3000));
+        CHECK_TRUE(lastFrameEpoch(engine) == 1);
+
+        // 倍速：引擎接受后源流改倍速，之后送引擎的帧用新 epoch / speed: accepted, the source changes speed and frames
+        // to the engine use the new epoch afterwards
+        *speed_mode = 0;
+        auto granted = requestSpeed(masked, poller, 2.0f);
+        CHECK_TRUE(granted->ok);
+        CHECK_TRUE(masked->speed(2.0f));
+        CHECK_TRUE(replay.events->last_speed == 2.0f);
+        CHECK_TRUE(waitUntil([&]() {
+            auto msgs = engine.received();
+            for (auto &msg : msgs) {
+                if (msg.type == MaskProto::kFrame && frameEpoch(msg) == 2) {
+                    return true;
+                }
+            }
+            return false;
+        }, 3000));
+
+        // 倍速：上一个还没回复时新的按 pending 失败 / speed: a new one fails with pending while one is unanswered
+        *speed_mode = 2;
+        auto slow = requestSpeed(masked, poller, 4.0f, false);
+        sleepMS(100);
+        auto second = requestSpeed(masked, poller, 8.0f);
+        CHECK_TRUE(!second->ok && second->code == "pending");
+        CHECK_TRUE(waitUntil([slow]() { return slow->done.load(); }, 3000) && slow->ok);
+
+        // 引擎接受了、源流却改不成倍速：打码流关闭 / Accepted by the engine but the source refuses the speed: closed
+        replay.events->speed_ok = false;
+        CHECK_TRUE(!masked->speed(4.0f));
+        masked = nullptr;
+        CHECK_TRUE(maskedGone(replay));
+        CHECK_TRUE(out.raw() == 0);
+    }
+    {
+        // B 帧：会话中途发现 B 帧时关闭；同一路录像的下一个回放会话 OPEN 带 b_frames=true
+        // B-frames: found mid-session, the stream closes; the next replay session of the same recording opens with b_frames=true
+        FakeEngine engine(path, echoMasked);
+        {
+            TestSource replay(replay_app, "dev2/ch1/main/sid_bbbb", true);
+            auto masked = findMaskedPlayback(replay, session);
+            CHECK_TRUE(masked != nullptr);
+            if (masked) {
+                CHECK_TRUE(acquire(masked, poller)->ok);
+                CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFrame) > 0; }, 3000));
+                replay.setBFrames(true);
+                masked = nullptr;
+                CHECK_TRUE(maskedGone(replay));
+            }
+        }
+        TestSource replay(replay_app, "dev2/ch1/main/sid_cccc", true);
+        auto masked = findMaskedPlayback(replay, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            auto msgs = engine.received();
+            int opens = 0;
+            bool second_has_bframes = false;
+            for (auto &msg : msgs) {
+                if (msg.type == MaskProto::kOpen && ++opens == 2) {
+                    second_has_bframes = msg.payload.find("\"b_frames\":true") != string::npos;
+                }
+            }
+            CHECK_TRUE(opens == 2 && second_has_bframes);
+        }
+    }
+    {
+        // 回放积压：引擎卡住时暂停回放读取、不丢帧，排空后恢复 / Replay back-pressure: with the engine stuck the replay
+        // is paused instead of dropping frames, and resumed once drained
+        setConfig(Mask::kMaxPendingFrames, "2");
+        FakeEngine engine(path, stallOnce(1500));
+        SourceShape shape;
+        shape.pad = 256 * 1024;
+        TestSource replay(replay_app, "dev3/ch1/main/sid_dddd", true, shape);
+        auto masked = findMaskedPlayback(replay, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            CHECK_TRUE(waitUntil([&]() { return replay.events->pause_on.load() > 0; }, 3000));
+            CHECK_TRUE(waitUntil([&]() { return replay.events->pause_off.load() > 0 && !replay.events->paused; }, 8000));
+            CHECK_TRUE(waitUntil([&]() { return sentPictures(engine).size() >= 30; }, 8000));
+            auto sent = sentPictures(engine);
+            for (size_t i = 1; i < sent.size(); ++i) {
+                CHECK_TRUE(sent[i].seq == sent[i - 1].seq + 1);
+            }
+        }
+        setConfig(Mask::kMaxPendingFrames, "60");
+    }
+}
+
+// 一个最简单的 RTSP 客户端：每次发一个请求、读一个回复 / A minimal RTSP client: one request, one reply at a time
+class RtspTestClient {
+public:
+    explicit RtspTestClient(uint16_t port) {
+        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        struct timeval tv { 8, 0 };
+        setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        CHECK_TRUE(::connect(_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+    }
+    ~RtspTestClient() { ::close(_fd); }
+
+    // 返回回复（含头和正文），连接关闭或超时时为空 / The reply (headers and body), empty on close or timeout
+    // DESCRIBE 回 401 时按 Digest（用户 u、密码 pw，测试里的鉴权监听接受它）再发一次
+    // A DESCRIBE answered 401 is sent again with Digest auth (user u, password pw, accepted by the test's auth listeners)
+    string request(const string &method, const string &url, const string &headers = "") {
+        auto reply = send(method, url, headers);
+        if (method == "DESCRIBE" && status(reply) == 401) {
+            auto pos = reply.find("nonce=\"");
+            auto nonce = pos == string::npos ? string() : reply.substr(pos + 7, reply.find('"', pos + 7) - pos - 7);
+            auto ha1 = MD5("u:test:pw").hexdigest();
+            auto ha2 = MD5("DESCRIBE:" + url).hexdigest();
+            auto response = MD5(ha1 + ":" + nonce + ":" + ha2).hexdigest();
+            reply = send(method, url, headers + "Authorization: Digest username=\"u\", realm=\"test\", nonce=\"" + nonce
+                         + "\", uri=\"" + url + "\", response=\"" + response + "\"\r\n");
+        }
+        return reply;
+    }
+
+    string send(const string &method, const string &url, const string &headers) {
+        auto cseq = ++_cseq;
+        auto req = method + " " + url + " RTSP/1.0\r\nCSeq: " + to_string(cseq) + "\r\n" + headers + "\r\n";
+        writeAll(_fd, req);
+        string reply;
+        char buf[4096];
+        while (true) {
+            // 跳过 PLAY 之后在同一连接上收到的 RTP 包（$ + 通道 + 2 字节长度）/ Skip the RTP packets interleaved after PLAY
+            while (reply.size() >= 4 && reply[0] == '$') {
+                size_t len = ((uint8_t)reply[2] << 8) | (uint8_t)reply[3];
+                if (reply.size() < 4 + len) {
+                    break;
+                }
+                reply.erase(0, 4 + len);
+            }
+            auto end = reply[0] == '$' ? string::npos : reply.find("\r\n\r\n");
+            if (end != string::npos) {
+                auto pos = reply.find("Content-Length:");
+                size_t body = pos == string::npos || pos > end ? 0 : (size_t)atoi(reply.data() + pos + 15);
+                if (reply.size() >= end + 4 + body) {
+                    lastCSeqOk = reply.find("CSeq: " + to_string(cseq) + "\r\n") != string::npos;
+                    return reply;
+                }
+            }
+            auto n = ::read(_fd, buf, sizeof(buf));
+            if (n <= 0) {
+                return reply;
+            }
+            reply.append(buf, n);
+        }
+    }
+
+    static int status(const string &reply) { return reply.size() > 12 ? atoi(reply.data() + 9) : 0; }
+    static string header(const string &reply, const string &name) {
+        auto pos = reply.find(name + ": ");
+        if (pos == string::npos) {
+            return "";
+        }
+        pos += name.size() + 2;
+        return reply.substr(pos, reply.find_first_of(";\r", pos) - pos);
+    }
+
+    bool lastCSeqOk = false;
+
+private:
+    int _fd = -1;
+    int _cseq = 0;
+};
+
+// RTSP 会话：PLAY 时的 453 / 503 / 200、组播拒绝、CSeq / RTSP sessions: 453 / 503 / 200 at PLAY, multicast refusal, CSeq
+void testRtspSession(const string &path) {
+    // RTSP 鉴权：realm 固定，用户 u 的密码为 pw / RTSP auth: a fixed realm, user u with password pw
+    static int auth_tag;
+    NoticeCenter::Instance().addListener(&auth_tag, Broadcast::kBroadcastOnGetRtspRealm, [](BroadcastOnGetRtspRealmArgs) { invoker("test"); });
+    NoticeCenter::Instance().addListener(&auth_tag, Broadcast::kBroadcastOnRtspAuth, [](BroadcastOnRtspAuthArgs) { invoker(false, "pw"); });
+    auto server = make_shared<TcpServer>();
+    server->start<RtspSession>(0, "127.0.0.1");
+    auto port = server->getPort();
+    // stream 不带 app 时按 live / Without an app, stream is under live
+    auto describeSetup = [&](RtspTestClient &client, const string &stream, const string &transport) -> string {
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/" + (stream.find('/') == string::npos ? "live/" : "") + stream + "?mask=true";
+        auto sdp = client.request("DESCRIBE", url, "Accept: application/sdp\r\n");
+        CHECK_TRUE(RtspTestClient::status(sdp) == 200);
+        auto base = RtspTestClient::header(sdp, "Content-Base");
+        auto pos = sdp.find("a=control:", sdp.find("m=video"));
+        auto control = pos == string::npos ? string() : sdp.substr(pos + 10, sdp.find("\r\n", pos) - pos - 10);
+        auto track_url = control.find("rtsp://") == 0 ? control : base + control;
+        return client.request("SETUP", track_url, "Transport: " + transport + "\r\n");
+    };
+    const string tcp = "RTP/AVP/TCP;unicast;interleaved=0-1";
+    {
+        // 组播：SETUP 回 461，引擎不会被连 / Multicast: SETUP gets 461 and the engine is never contacted
+        FakeEngine engine(path, echoMasked);
+        TestSource live("live", "rtsp_multicast");
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, "rtsp_multicast", "RTP/AVP;multicast");
+        CHECK_TRUE(RtspTestClient::status(setup) == 461);
+        CHECK_TRUE(engine.count(MaskProto::kOpen) == 0);
+    }
+    {
+        // 资源占满：PLAY 回 453 并断开 / Busy: PLAY gets 453 and the connection closes
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &) {
+            writeAll(fd, MaskProto::encode(MaskProto::kBusy, "{\"reason\":\"busy\"}"));
+            return false;
+        });
+        TestSource live("live", "rtsp_busy");
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, "rtsp_busy", tcp);
+        CHECK_TRUE(RtspTestClient::status(setup) == 200);
+        auto play = client.request("PLAY", "rtsp://127.0.0.1:" + to_string(port) + "/live/rtsp_busy?mask=true",
+                                   "Session: " + RtspTestClient::header(setup, "Session") + "\r\nRange: npt=0.000-\r\n");
+        CHECK_TRUE(RtspTestClient::status(play) == 453 && client.lastCSeqOk);
+        CHECK_TRUE(play.find("Connection: Close") != string::npos || play.find("Connection: close") != string::npos);
+    }
+    {
+        // 引擎出错：PLAY 回 503 / Engine error: PLAY gets 503
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &) {
+            writeAll(fd, MaskProto::encode(MaskProto::kError, "{\"reason\":\"internal\"}"));
+            return false;
+        });
+        TestSource live("live", "rtsp_error");
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, "rtsp_error", tcp);
+        auto play = client.request("PLAY", "rtsp://127.0.0.1:" + to_string(port) + "/live/rtsp_error?mask=true",
+                                   "Session: " + RtspTestClient::header(setup, "Session") + "\r\n");
+        CHECK_TRUE(RtspTestClient::status(play) == 503 && client.lastCSeqOk);
+    }
+    {
+        // 正常：PLAY 回一次 200；无效的倍速回 400 / Normal: one PLAY 200; an invalid speed gets 400
+        FakeEngine engine(path, echoMasked);
+        TestSource live("live", "rtsp_ok");
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, "rtsp_ok", tcp);
+        auto session_id = RtspTestClient::header(setup, "Session");
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/live/rtsp_ok?mask=true";
+        auto play = client.request("PLAY", url, "Session: " + session_id + "\r\n");
+        CHECK_TRUE(RtspTestClient::status(play) == 200 && client.lastCSeqOk);
+        auto bad = client.request("PLAY", url, "Session: " + session_id + "\r\nScale: nan\r\n");
+        CHECK_TRUE(RtspTestClient::status(bad) == 400);
+    }
+    {
+        // 打码回放：引擎没名额改倍速回 453、源 seek 不成回 457，会话都保持 / Masked replay: a speed change the engine has
+        // no room for gets 453 and a seek the source refuses gets 457, the session staying in both
+        GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+            if (msg.type == MaskProto::kSpeed) {
+                return writeAll(fd, MaskProto::encode(MaskProto::kSpeedAck, "{\"ok\":false,\"reason\":\"busy\",\"detail\":\"no room\"}"));
+            }
+            return echoMasked(fd, msg);
+        });
+        TestSource replay(replay_app, "rtsp_replay", true);
+        CHECK_TRUE(waitUntil([&]() { return replay.find() != nullptr; }, 5000));
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, replay_app + "/rtsp_replay", tcp);
+        CHECK_TRUE(RtspTestClient::status(setup) == 200);
+        auto session_hdr = "Session: " + RtspTestClient::header(setup, "Session") + "\r\n";
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/" + replay_app + "/rtsp_replay?mask=true";
+        CHECK_TRUE(RtspTestClient::status(client.request("PLAY", url, session_hdr)) == 200);
+        auto speed = client.request("PLAY", url, session_hdr + "Scale: 2\r\n");
+        CHECK_TRUE(RtspTestClient::status(speed) == 453 && client.lastCSeqOk);
+        CHECK_TRUE(speed.find("Connection: Close") == string::npos && speed.find("Connection: close") == string::npos);
+        CHECK_TRUE(replay.events->last_speed == 0.0f);
+        replay.events->seek_ok = false;
+        auto seek = client.request("PLAY", url, session_hdr + "Range: npt=30.000-\r\n");
+        CHECK_TRUE(RtspTestClient::status(seek) == 457 && client.lastCSeqOk);
+        replay.events->seek_ok = true;
+        auto seek_ok = client.request("PLAY", url, session_hdr + "Range: npt=10.000-\r\n");
+        CHECK_TRUE(RtspTestClient::status(seek_ok) == 200 && replay.events->position >= 10000);
+    }
+    server = nullptr;
+    NoticeCenter::Instance().delListener(&auth_tag);
+}
+
+} // namespace
+
+int main() {
+    // 对端断开后再写不能让进程退出 / Writing after the peer closed must not kill the process
+    signal(SIGPIPE, SIG_IGN);
+    Logger::Instance().add(std::make_shared<ConsoleChannel>("ConsoleChannel", LError));
+    // 打码流在测试期间不会因为没人 PLAY 被回收 / Masked streams are not reclaimed for lack of PLAY during the test
+    setConfig(Mask::kPlayWaitSec, "60");
+    setConfig(Mask::kOpenTimeoutMS, "2000");
+    auto path = "/tmp/zlm_mask_test_" + to_string(getpid()) + ".sock";
+    setConfig(Mask::kSocketPath, path);
+    auto poller = EventPollerPool::Instance().getPoller();
+
+    testParse();
+    testProtocol();
+    testExtPlaybackWindow();
+    testExtPlaybackControl();
+    testReplaySessionNpt();
+    testRtspMuxerNtp();
+    testClient(poller, path);
+    testMediaSinkAudio();
+    testMaskSource(poller, path);
+    testLiveBacklog(poller, path);
+    testMaskedPlayback(poller, path);
+    testRtspSession(path);
+
+    if (g_failed) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_failed);
+        return 1;
+    }
+    std::printf("OK\n");
+    return 0;
+}
+
+#endif // !defined(_WIN32)

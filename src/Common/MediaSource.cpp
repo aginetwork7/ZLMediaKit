@@ -18,6 +18,7 @@
 #include "Common/MultiMediaSourceMuxer.h"
 #include "Record/MP4Reader.h"
 #include "RtspReplay/RtspReplaySourceFactory.h"
+#include "Mask/MaskSource.h"
 #include "Thread/WorkThreadPool.h"
 #include "PacketCache.h"
 
@@ -394,6 +395,54 @@ static MediaSource::Ptr find_l(const string &schema, const string &vhost_in, con
 
 static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &session, bool retry,
                         const function<void(const MediaSource::Ptr &src)> &cb){
+    // 打码请求（mask=true）：先按原始地址找到源流（直播源或新建的回放会话），再派生打码流。
+    // 任何失败都返回空，绝不回退到原始流（fail-closed）。失败一律按“流不存在”回复（RTSP 404），不区分原因，
+    // 不向请求方透露打码没开、参数不对还是源流不存在；原因记在日志里。不需要源流就能判断的拒绝先做，免得白建回放会话
+    // Masked request (mask=true): find the source by the raw url (live stream or a new replay session),
+    // then derive the masked stream. Every failure yields nullptr, never the raw stream (fail-closed). Every failure
+    // is answered as "no such stream" (RTSP 404) whatever the cause, telling the requester nothing about whether
+    // masking is off, the parameters are wrong or the source is missing; the cause goes to the log. Refusals that
+    // need no source come first, so no replay session is created for nothing
+    auto mask_req = MaskRequest::parse(info.params);
+    if (mask_req.enabled) {
+        GET_CONFIG(bool, mask_enable, Mask::kEnable);
+        if (!mask_enable) {
+            WarnL << "mask: masked play refused, mask.enable=0: " << info.getUrl();
+            cb(nullptr);
+            return;
+        }
+        if (info.schema != RTSP_SCHEMA) {
+            WarnL << "mask: masked play refused, only rtsp is supported: " << info.getUrl();
+            cb(nullptr);
+            return;
+        }
+        if (!mask_req.valid) {
+            WarnL << "mask: masked play refused, fps / speed_fps must be 0-" << MaskRequest::kMaxFps << " and res 0-"
+                  << MaskRequest::kMaxRes << ": " << info.getUrl();
+            cb(nullptr);
+            return;
+        }
+        // 只去掉打码参数，其余参数照常用于查找源流 / Only the mask parameters are dropped; the rest still apply to the source lookup
+        MediaInfo raw = info;
+        raw.params = MaskRequest::stripParams(info.params);
+        if (MaskRequest::parse(raw.params).enabled) {
+            // 去掉打码参数后仍是打码请求（不应发生）：拒绝，不再递归 / Still masked after stripping (should not happen): refuse, never recurse
+            WarnL << "mask: masked play refused, mask parameter not stripped: " << info.getUrl();
+            cb(nullptr);
+            return;
+        }
+        weak_ptr<Session> weak_session = session;
+        findAsync_l(raw, session, retry, [info, mask_req, weak_session, cb](const MediaSource::Ptr &src) {
+            auto strong_session = weak_session.lock();
+            if (!src || !strong_session) {
+                cb(nullptr);
+                return;
+            }
+            MaskSource::findAsync(info, mask_req, src, strong_session, cb);
+        });
+        return;
+    }
+
     weak_ptr<Session> weak_session = session;
     // Continuation that performs the actual lookup. For replay it is invoked after the heavy
     // catalog scan / openMP4 probe has finished off the request poller; for every other path it

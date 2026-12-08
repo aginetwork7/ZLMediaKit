@@ -47,6 +47,11 @@ public:
     // Timing stats collected during setup()/start(); all fields are 0 before start().
     const PerfStats &getPerfStats() const;
 
+    // 文件偏移（毫秒，相对第一个分片的起点，超过 uint32 的按 uint32 上限）换算成会话 NPT（相对窗口起点，早于窗口起点的为 0）
+    // A file offset (ms from the first segment's start, clamped to uint32) as the session NPT (ms from the window
+    // begin, 0 before it)
+    static uint64_t sessionNpt(uint64_t base_file_begin_at_ms, uint64_t window_begin_at_ms, uint64_t offset_ms);
+
 private:
     bool seekTo(MediaSource &sender, uint32_t stamp) override;
     bool pause(MediaSource &sender, bool pause) override;

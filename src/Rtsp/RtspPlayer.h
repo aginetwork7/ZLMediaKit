@@ -41,6 +41,70 @@ struct ExtPlaybackWindow {
     std::string playRange(uint32_t pos_ms) const;
 };
 
+// 外接回放的控制状态（不涉及网络，RtspPlayer 负责发请求和计时）：
+// - PAUSE / PLAY 一次只发一个：上一个没回复时，后来的排队（只留最新的一个控制和最新的倍速），回复后先发控制再发倍速。
+//   ZLM 的 RTSP 客户端只认最后一个请求的回复，摄像机也可能乱序处理连发的 PAUSE 和 PLAY；
+// - 位置 = 最近一次 PLAY 成功时的位置 + 之后经过的时间 × 倍速，暂停时不走。
+// 时间都由调用方传入（毫秒），便于测试
+// Control state of an external playback (no networking; RtspPlayer sends the requests and runs the timers):
+// - One PAUSE / PLAY at a time: while one is unanswered the next waits (only the latest control and the latest speed
+//   are kept), and once answered the control goes first, then the speed. This client only matches the last
+//   request's answer, and a camera may process a PAUSE and PLAY sent back to back out of order;
+// - The position is where the last successful PLAY started plus the time since then times the speed; it stands still
+//   while paused.
+// Times are passed in by the caller (ms) so it can be tested
+class ExtPlaybackControl {
+public:
+    enum class Op { kPlay, kPause, kSeek, kSpeed };
+    struct Request {
+        Op op = Op::kPlay;
+        uint32_t pos_ms = 0; // kPlay / kSeek：定位到的位置 / kPlay / kSeek: the position to go to
+        float speed = 0;     // kSpeed
+    };
+    // 回复的处理结果 / What an answer means
+    enum class Reply {
+        kDone,   // 处理完，可以发排队的下一个 / Handled, the queued next one may go
+        kFailed, // 控制失败，应结束拉流（队列已清空）/ The control failed, end the pull (the queue is cleared)
+    };
+
+    void reset(const ExtPlaybackWindow &window);
+    // 拉流开始的第一个 PLAY（从注册的起点开始）/ The first PLAY of the pull (from the registered begin)
+    Request start();
+    // 拉流端的操作：有请求要马上发时返回 true 并填 out，正在等回复时排队并返回 false
+    // Puller operations: true with out filled when a request goes now, false when queued behind an unanswered one
+    bool pause(uint64_t now_ms, Request &out);
+    // 恢复：从当前位置继续；没暂停过时什么都不发（拉流端每次 PLAY 都带一次恢复，seek 自己的 PLAY 已经在播）
+    // Resume from the current position; nothing when not paused (every PLAY of the puller comes with one, and a seek's
+    // own PLAY already plays)
+    bool resume(uint64_t now_ms, Request &out);
+    bool seek(uint32_t pos_ms, uint64_t now_ms, Request &out);
+    bool speed(float speed, uint64_t now_ms, Request &out);
+    // 当前请求的回复 / The answer to the request in flight
+    Reply onReply(bool ok, uint64_t now_ms);
+    // 回复处理完后取排队的下一个（控制优先，倍速其次）/ After an answer, the queued next one (control first, then speed)
+    bool takeNext(uint64_t now_ms, Request &out);
+    // 请求没有回复等原因结束拉流：清空队列 / The pull ends (an unanswered request etc.): clear the queue
+    void abort();
+
+    uint32_t position(uint64_t now_ms) const;
+    bool paused() const { return _paused; }
+    bool inflight() const { return _inflight; }
+
+private:
+    bool submit(Op op, uint32_t pos_ms, uint64_t now_ms, Request &out);
+
+    uint32_t _pos_ms = 0;     // 最近一次 PLAY 成功时的位置 / position of the last successful PLAY
+    uint64_t _anchor_ms = 0;  // 那一刻的时间 / the time then
+    float _speed = 1.0f;
+    bool _playing = false;
+    bool _paused = false;     // 拉流端暂停了 / paused by the puller
+    bool _inflight = false;
+    Request _current;
+    bool _has_next = false;
+    Request _next;            // 排队的控制（只留最新的）/ the queued control (latest only)
+    float _next_speed = 0;    // 排队的倍速（0 表示没有）/ queued speed (0: none)
+};
+
 class RtspPlayer : public PlayerBase, public toolkit::TcpClient, public RtspSplitter, public RtpReceiver {
 public:
     using Ptr = std::shared_ptr<RtspPlayer>;
@@ -66,7 +130,7 @@ public:
     // seek 到 pos_ms（距时间轴起点的毫秒数）/ Seek to pos_ms (ms from the timeline origin)
     void extSeekTo(uint32_t pos_ms);
     uint32_t getExtPositionMS() const;
-    bool isExtPaused() const { return _ext_paused; }
+    bool isExtPaused() const { return _ext.paused(); }
 
 protected:
     // 派生类回调函数  [AUTO-TRANSLATED:61e20903]
@@ -239,30 +303,16 @@ private:
     // 用户自定义rtsp头
     StrCaseMap _custom_header;
 
-    // 外接回放，见 extSeekTo / External playback, see extSeekTo
+    // 外接回放，见 extSeekTo 和 ExtPlaybackControl / External playback, see extSeekTo and ExtPlaybackControl
     ExtPlaybackWindow _ext_window;
-    uint32_t _ext_pos_ms = 0;      // 最近一次 PLAY 成功时的位置 / position of the last successful PLAY
-    uint32_t _ext_pending_pos_ms = 0;
-    float _ext_speed = 1.0f;
-    bool _ext_playing = false;
-    bool _ext_paused = false;      // 拉流端暂停了 / paused by the puller
-    toolkit::Ticker _ext_play_ticker;
-    // 外接回放的 PAUSE / PLAY 一次只发一个：上一个没回复时，后来的排队（只留最新的），回复后再发。
-    // ZLM 的 RTSP 客户端只认最后一个请求的回复，摄像机也可能乱序处理连发的 PAUSE 和 PLAY
-    // External playback sends one PAUSE / PLAY at a time: while one is unanswered the next waits (the latest
-    // only) and goes once it is answered. This client only matches the last request's answer, and a camera may
-    // process a PAUSE and PLAY sent back to back out of order
+    ExtPlaybackControl _ext;
     // 拉流开始后的每个控制请求都要在 Client::kTimeoutMS 内得到回复，否则结束拉流（打码流随之关闭，fail-closed）
     // Every control request after the pull started must be answered within Client::kTimeoutMS, or the pull ends
     // (and the masked stream with it, fail-closed)
-    bool _ext_inflight = false;
     std::shared_ptr<toolkit::Timer> _ext_reply_timer;
-    std::function<void()> _ext_next;
-    float _ext_next_speed = 0;     // 排队的倍速（0 表示没有）/ queued speed (0: none)
-    void extControl(int type, uint32_t pos_ms);
-    void extStartRequest();
-    void extSendNext();
-    void extFail(const std::string &what, const Parser &parser);
+    void extSend(const ExtPlaybackControl::Request &req);
+    void extStartTimer();
+    bool extOnReply(bool ok, const char *what, const Parser &parser);
     void sendSpeed(float speed);
 };
 

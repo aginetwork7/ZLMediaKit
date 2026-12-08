@@ -41,7 +41,9 @@ public:
         Json::Value ack;      // OPEN_ACK 内容 / OPEN_ACK content
     };
     using OpenCB = std::function<void(const OpenResult &result)>;
-    using FrameCB = std::function<void(const MaskProto::FrameInfo &frame)>;
+    // data 是这一帧的压缩数据（拥有内存，可以直接缓存）；frame.data / frame.size 指向同一段
+    // data holds the frame's compressed bytes (owned, safe to cache); frame.data / frame.size point at the same bytes
+    using FrameCB = std::function<void(const MaskProto::FrameInfo &frame, const toolkit::Buffer::Ptr &data)>;
     using ErrorCB = std::function<void(const std::string &reason)>;
     using SpeedCB = std::function<void(bool ok, const std::string &reason)>;
     using DrainCB = std::function<void()>;
@@ -80,7 +82,7 @@ public:
 
 private:
     std::string connectEngine(const std::string &socket_path);
-    void onMessage(const MaskProto::Message &msg);
+    void onMessage(MaskProto::Message &msg);
     void fail(const std::string &code, const std::string &message);
     void send(std::string data);
 

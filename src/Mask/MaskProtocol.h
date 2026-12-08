@@ -77,12 +77,15 @@ std::string encodeFrame(uint8_t type, uint32_t epoch, bool key_frame, int64_t pt
 // 解析 FRAME / OUT_FRAME 的负载；格式错误返回 false / Parse a FRAME / OUT_FRAME payload; false if malformed
 bool parseFrame(const Message &msg, FrameInfo &out);
 
-// 流式解码：喂入任意切分的字节，凑齐一条消息就回调一次；格式错误时返回 false，调用方应断开连接
+// 流式解码：喂入任意切分的字节，凑齐一条消息就回调一次；格式错误时返回 false，调用方应断开连接。
+// 每个负载字节只拷贝一次：头解析完后直接写进这条消息自己的 payload；回调可以把 payload move 走
 // Streaming decoder: feed arbitrarily split bytes, one callback per complete message; returns false
-// on a malformed stream, after which the caller must drop the connection
+// on a malformed stream, after which the caller must drop the connection.
+// Each payload byte is copied once: after the header, bytes go straight into the message's own payload, and the
+// callback may move the payload out
 class Decoder {
 public:
-    using MessageCB = std::function<void(const Message &msg)>;
+    using MessageCB = std::function<void(Message &msg)>;
     explicit Decoder(MessageCB cb) : _cb(std::move(cb)) {}
     bool input(const char *data, size_t size);
     // input 返回 false 时的具体原因 / Why input returned false
@@ -91,7 +94,12 @@ public:
 private:
     bool fail(std::string error);
 
-    std::string _buf;
+    // 还没收齐的头 / The header received so far
+    std::string _header;
+    // 头已收齐、正在收负载的消息 / The message whose header is in and whose payload is being received
+    bool _in_payload = false;
+    size_t _length = 0;
+    Message _msg;
     std::string _error;
     MessageCB _cb;
 };

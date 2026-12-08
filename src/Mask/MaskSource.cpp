@@ -10,6 +10,7 @@
 
 #include "MaskSource.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -96,17 +97,23 @@ bool parseBounded(const string &v, int max, int &out) {
     return true;
 }
 
-// 等待用的轮询：每 kPollStepMS 检查一次，超过 timeout_ms（按实际经过的时间算）就放弃。
-// 用轮询而不是事件：源流 track 就绪没有可从外部订阅的事件；打码流注册发生在 setup() 里（同一流程紧接着），
-// 一般一两次检查就结束，只有源流迟迟等不到关键帧时才会轮询到超时
-// Polling wait: check every kPollStepMS and give up after timeout_ms (by the time really elapsed).
-// Polling instead of events: a source's track readiness has no event to subscribe to from outside, and the masked
-// stream registers inside setup() right before, so it usually ends after a check or two; it only runs to the
-// timeout when the source never gets a keyframe
-constexpr int kPollStepMS = 20;
+// 等待用的轮询：第一次在 kPollFirstStepMS 后检查，之后间隔逐次翻倍到 kPollMaxStepMS，超过 timeout_ms（按实际经过的
+// 时间算）就放弃。用轮询而不是事件：源流 track 就绪没有可从外部订阅的事件；打码流注册发生在 setup() 里（同一流程
+// 紧接着），一般一两次检查就结束。源流迟迟等不到关键帧（长 GOP）时间隔退到上限，每个等待中的请求每秒最多查 10 次
+// Polling wait: the first check after kPollFirstStepMS, then the interval doubles up to kPollMaxStepMS; give up after
+// timeout_ms (by the time really elapsed). Polling instead of events: a source's track readiness has no event to
+// subscribe to from outside, and the masked stream registers inside setup() right before, so it usually ends after a
+// check or two. When a source is slow to get a keyframe (long GOP) the interval backs off to the cap, at most 10
+// checks a second per waiting request
+constexpr int kPollFirstStepMS = 20;
+constexpr int kPollMaxStepMS = 100;
+
+int nextPollStep(int step_ms) {
+    return std::min(step_ms * 2, kPollMaxStepMS);
+}
 
 void pollUntil(const EventPoller::Ptr &poller, const shared_ptr<Ticker> &since, int timeout_ms, const function<bool()> &ready,
-               const function<void(bool ready)> &done) {
+               const function<void(bool ready)> &done, int step_ms = kPollFirstStepMS) {
     if (ready()) {
         done(true);
         return;
@@ -115,8 +122,8 @@ void pollUntil(const EventPoller::Ptr &poller, const shared_ptr<Ticker> &since, 
         done(false);
         return;
     }
-    poller->doDelayTask(kPollStepMS, [poller, since, timeout_ms, ready, done]() {
-        pollUntil(poller, since, timeout_ms, ready, done);
+    poller->doDelayTask(step_ms, [poller, since, timeout_ms, ready, done, step_ms]() {
+        pollUntil(poller, since, timeout_ms, ready, done, nextPollStep(step_ms));
         return 0;
     });
 }
@@ -576,9 +583,9 @@ void MaskSource::onOpened(const MaskEngineClient::OpenResult &result) {
     }
     InfoL << "mask: session opened " << _out_tuple.shortUrl() << ", output " << plan;
     weak_ptr<MaskSource> weak_self = shared_from_this();
-    _client->setOnFrame([weak_self](const MaskProto::FrameInfo &frame) {
+    _client->setOnFrame([weak_self](const MaskProto::FrameInfo &frame, const Buffer::Ptr &data) {
         if (auto strong_self = weak_self.lock()) {
-            strong_self->onEngineFrame(frame);
+            strong_self->onEngineFrame(frame, data);
         }
     });
     _client->setOnError([weak_self](const string &reason) {
@@ -807,7 +814,7 @@ void MaskSource::applySourcePause() {
     }
 }
 
-void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame) {
+void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame, const Buffer::Ptr &data) {
     if (_state != State::kActive || frame.epoch != _epoch) {
         // seek 前的残帧 / Leftovers from before a seek
         return;
@@ -843,12 +850,13 @@ void MaskSource::onEngineFrame(const MaskProto::FrameInfo &frame) {
                   << ", no absolute time: " << _out_tuple.shortUrl();
         }
     }
-    auto out = Factory::getFrameFromPtr(_codec, frame.data, frame.size, pts_ms, pts_ms);
+    // 帧直接持有引擎消息的缓冲，muxer 缓存它不需要再拷贝 / The frame holds the engine message's buffer, so the muxer
+    // can cache it without another copy
+    auto out = Factory::getFrameFromBuffer(_codec, data, pts_ms, pts_ms);
     if (!out) {
         return;
     }
-    // 负载在回调返回后就失效，muxer 可能缓存帧，必须拷贝 / The payload dies after this callback and the muxer may cache frames
-    _muxer->inputFrame(Frame::getCacheAbleFrame(out));
+    _muxer->inputFrame(out);
     _sent_since_output = 0;
     _last_output.resetTime();
 }

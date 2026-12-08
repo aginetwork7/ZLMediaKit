@@ -27,7 +27,7 @@ using namespace toolkit;
 namespace mediakit {
 
 MaskEngineClient::MaskEngineClient(EventPoller::Ptr poller)
-    : _poller(std::move(poller)), _decoder([this](const MaskProto::Message &msg) { onMessage(msg); }) {}
+    : _poller(std::move(poller)), _decoder([this](MaskProto::Message &msg) { onMessage(msg); }) {}
 
 MaskEngineClient::~MaskEngineClient() {
     _closed = true;
@@ -127,7 +127,7 @@ void MaskEngineClient::open(const string &socket_path, const Json::Value &reques
     send(MaskProto::encode(MaskProto::kOpen, writer.write(request)));
 }
 
-void MaskEngineClient::onMessage(const MaskProto::Message &msg) {
+void MaskEngineClient::onMessage(MaskProto::Message &msg) {
     if (_closed) {
         return;
     }
@@ -172,7 +172,13 @@ void MaskEngineClient::onMessage(const MaskProto::Message &msg) {
                 return;
             }
             if (_on_frame) {
-                _on_frame(frame);
+                // 负载整段 move 进帧缓冲，去掉帧字段即为压缩帧，不再拷贝 / Move the payload into the frame buffer and
+                // skip the frame fields: the compressed frame with no further copy
+                auto data = std::make_shared<BufferLikeString>(std::move(msg.payload));
+                data->erase(0, MaskProto::kFrameFieldsSize);
+                frame.data = data->data();
+                frame.size = data->size();
+                _on_frame(frame, data);
             }
             return;
         }

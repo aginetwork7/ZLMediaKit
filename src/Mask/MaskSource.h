@@ -123,7 +123,7 @@ private:
     // keyframe after a seek, waiting for a keyframe before feeding the engine; any gate that holds drops the frame
     bool passInputGates(uint64_t dts, bool key_frame);
     void sendToEngine(uint64_t pts, const toolkit::Buffer::Ptr &buffer, bool key_frame);
-    void onEngineFrame(const MaskProto::FrameInfo &frame);
+    void onEngineFrame(const MaskProto::FrameInfo &frame, const toolkit::Buffer::Ptr &data);
     void checkStall();
     void askSpeed(float speed, const toolkit::EventPoller::Ptr &caller, SpeedCB cb);
     // 回放背压：引擎发送缓冲积压时暂停回放读取，排空后恢复（与用户的暂停合并）

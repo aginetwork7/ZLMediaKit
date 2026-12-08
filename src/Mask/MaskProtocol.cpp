@@ -10,6 +10,8 @@
 
 #include "MaskProtocol.h"
 
+#include <algorithm>
+
 namespace mediakit {
 namespace MaskProto {
 
@@ -83,44 +85,55 @@ bool Decoder::fail(std::string error) {
 }
 
 bool Decoder::input(const char *data, size_t size) {
-    // 没有残留时直接在输入上解析，不先拷进缓冲 / With nothing left over, parse the input in place instead of copying it first
-    const bool in_place = _buf.empty();
-    if (!in_place) {
-        _buf.append(data, size);
-    }
-    const char *base = in_place ? data : _buf.data();
-    const size_t total = in_place ? size : _buf.size();
-    size_t offset = 0;
-    while (total - offset >= kHeaderSize) {
-        const char *h = base + offset;
-        if (getLE<uint16_t>(h) != kMagic) {
-            return fail("bad magic " + std::to_string(getLE<uint16_t>(h)));
+    while (true) {
+        if (!_in_payload) {
+            if (!size) {
+                return true;
+            }
+            auto take = std::min(kHeaderSize - _header.size(), size);
+            _header.append(data, take);
+            data += take;
+            size -= take;
+            if (_header.size() < kHeaderSize) {
+                return true;
+            }
+            const char *h = _header.data();
+            if (getLE<uint16_t>(h) != kMagic) {
+                return fail("bad magic " + std::to_string(getLE<uint16_t>(h)));
+            }
+            if (static_cast<uint8_t>(h[2]) != kVersion) {
+                return fail("protocol version " + std::to_string(static_cast<uint8_t>(h[2])) + ", expected " + std::to_string(kVersion));
+            }
+            _length = getLE<uint32_t>(h + 4);
+            if (_length > kMaxPayload) {
+                return fail("payload of " + std::to_string(_length) + " bytes over the limit");
+            }
+            _msg.type = static_cast<uint8_t>(h[3]);
+            _msg.payload.clear();
+            _header.clear();
+            _in_payload = true;
         }
-        if (static_cast<uint8_t>(h[2]) != kVersion) {
-            return fail("protocol version " + std::to_string(static_cast<uint8_t>(h[2])) + ", expected " + std::to_string(kVersion));
+        auto take = std::min(_length - _msg.payload.size(), size);
+        if (take) {
+            if (_msg.payload.empty()) {
+                // 数据到了才按整条预留，只有头的消息不占内存 / Reserve the whole payload once data arrives, not for a bare header
+                _msg.payload.reserve(_length);
+            }
+            _msg.payload.append(data, take);
+            data += take;
+            size -= take;
         }
-        size_t length = getLE<uint32_t>(h + 4);
-        if (length > kMaxPayload) {
-            return fail("payload of " + std::to_string(length) + " bytes over the limit");
+        if (_msg.payload.size() < _length) {
+            return true;
         }
-        if (total - offset < kHeaderSize + length) {
-            break;
+        _in_payload = false;
+        if (isFrame(_msg.type) && _length < kFrameFieldsSize) {
+            return fail("frame message type " + std::to_string(_msg.type) + " shorter than its fields");
         }
-        Message msg;
-        msg.type = static_cast<uint8_t>(h[3]);
-        msg.payload.assign(h + kHeaderSize, length);
-        offset += kHeaderSize + length;
-        if (isFrame(msg.type) && length < kFrameFieldsSize) {
-            return fail("frame message type " + std::to_string(msg.type) + " shorter than its fields");
-        }
+        Message msg = std::move(_msg);
+        _msg = Message();
         _cb(msg);
     }
-    if (in_place) {
-        _buf.assign(data + offset, size - offset);
-    } else {
-        _buf.erase(0, offset);
-    }
-    return true;
 }
 
 } // namespace MaskProto

@@ -755,9 +755,21 @@ static ApiAuthMode parseApiAuthMode(const char *value) {
     throw std::invalid_argument("ZLM_API_AUTH_MODE must be on or loopback, got '" + mode + "'");
 }
 
-// The peer address as the socket reports it; IPv4-mapped IPv6 is accepted too.
+// IPv4-mapped IPv6 loopback is accepted too.
 static bool isLoopbackPeer(const std::string &ip) {
     return ip.rfind("127.", 0) == 0 || ip == "::1" || ip.rfind("::ffff:127.", 0) == 0;
+}
+
+// The socket's own peer address. HttpSession::get_peer_ip() returns the
+// http.forwarded_ip_header value when that setting is used, and any client can
+// send that header, so it must not decide who skips the secret.
+// 必须用 socket 的原始对端地址：配置了 http.forwarded_ip_header 时，
+// HttpSession::get_peer_ip() 返回请求头里的值，客户端可以伪造。
+static std::string socketPeerIp(toolkit::SockInfo &sender) {
+    if (auto session = dynamic_cast<toolkit::Session *>(&sender)) {
+        return session->toolkit::Session::get_peer_ip();
+    }
+    return sender.get_peer_ip();
 }
 
 static constexpr char kLoginCookiePath[] = "/";
@@ -774,7 +786,7 @@ void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &he
     if (!HttpFileManager::isIPAllowed(ip)) {
         throw AuthException("Your ip is not allowed to access the service.");
     }
-    if (s_api_auth_mode == ApiAuthMode::Loopback && isLoopbackPeer(ip)) {
+    if (s_api_auth_mode == ApiAuthMode::Loopback && isLoopbackPeer(socketPeerIp(sender))) {
         return;
     }
 

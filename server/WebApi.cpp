@@ -8,7 +8,9 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <sys/stat.h>
 #include <math.h>
 #include <signal.h>
@@ -727,6 +729,37 @@ void getThreadsLoad(TaskExecutorGetterImp &getter, API_ARGS_MAP_ASYNC) {
     });
 }
 
+// ZLM_API_AUTH_MODE (environment) selects when the HTTP API asks for the secret:
+//   on (default, also when unset or empty): always (cookie login or secret), as upstream.
+//   loopback: a caller whose TCP peer is a loopback address (127.0.0.0/8, ::1) is let
+//     through without it; every other caller still needs it. For devices behind the
+//     ai-box HTTP gateway, which reaches ZLMediaKit over 127.0.0.1 after its own login
+//     and allows only its admins. Callers on the LAN keep the secret.
+// Any other value fails startup instead of silently trusting or refusing.
+// ZLM_API_AUTH_MODE（环境变量）决定 HTTP API 何时要求 secret：
+//   on（默认，未设置或为空时也是）：始终要求（cookie 登录或 secret），与上游一致。
+//   loopback：TCP 对端是回环地址（127.0.0.0/8、::1）时免 secret，其他来源照旧要求。
+//     用于 ai-box HTTP 网关后面的设备：网关已经登录并只放行管理员，经 127.0.0.1 转发。
+// 其他取值启动失败。
+enum class ApiAuthMode { On, Loopback };
+static ApiAuthMode s_api_auth_mode = ApiAuthMode::On;
+
+static ApiAuthMode parseApiAuthMode(const char *value) {
+    std::string mode = value ? value : "";
+    if (mode.empty() || mode == "on") {
+        return ApiAuthMode::On;
+    }
+    if (mode == "loopback") {
+        return ApiAuthMode::Loopback;
+    }
+    throw std::invalid_argument("ZLM_API_AUTH_MODE must be on or loopback, got '" + mode + "'");
+}
+
+// The peer address as the socket reports it; IPv4-mapped IPv6 is accepted too.
+static bool isLoopbackPeer(const std::string &ip) {
+    return ip.rfind("127.", 0) == 0 || ip == "::1" || ip.rfind("::ffff:127.", 0) == 0;
+}
+
 static constexpr char kLoginCookiePath[] = "/";
 static constexpr char kUnLoginCookieName[] = "ZLM_UNLOGIN";
 static constexpr char kLoginedCookieName[] = "ZLM_LOGINED";
@@ -740,6 +773,9 @@ void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &he
     auto ip = sender.get_peer_ip();
     if (!HttpFileManager::isIPAllowed(ip)) {
         throw AuthException("Your ip is not allowed to access the service.");
+    }
+    if (s_api_auth_mode == ApiAuthMode::Loopback && isLoopbackPeer(ip)) {
+        return;
     }
 
     try {
@@ -785,6 +821,10 @@ template void check_secret<std::string>(toolkit::SockInfo &, mediakit::HttpSessi
  * [AUTO-TRANSLATED:62e68c43]
  */
 void installWebApi() {
+    s_api_auth_mode = parseApiAuthMode(std::getenv("ZLM_API_AUTH_MODE"));
+    if (s_api_auth_mode == ApiAuthMode::Loopback) {
+        InfoL << "ZLM_API_AUTH_MODE=loopback: HTTP API callers on loopback addresses need no secret";
+    }
     addHttpListener();
 
     // 获取线程负载  [AUTO-TRANSLATED:3b0ece5c]

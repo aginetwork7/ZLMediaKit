@@ -39,6 +39,7 @@
 #endif //ENABLE_MYSQL
 
 #include "WebApi.h"
+#include "ApiAuth.h"
 #include "WebHook.h"
 #include "FFmpegSource.h"
 
@@ -729,36 +730,8 @@ void getThreadsLoad(TaskExecutorGetterImp &getter, API_ARGS_MAP_ASYNC) {
     });
 }
 
-// ZLM_API_AUTH_MODE (environment) selects when the HTTP API asks for the secret:
-//   on (default, also when unset or empty): always (cookie login or secret), as upstream.
-//   loopback: a caller whose TCP peer is a loopback address (127.0.0.0/8, ::1) is let
-//     through without it; every other caller still needs it. For devices behind the
-//     ai-box HTTP gateway, which reaches ZLMediaKit over 127.0.0.1 after its own login
-//     and allows only its admins. Callers on the LAN keep the secret.
-// Any other value fails startup instead of silently trusting or refusing.
-// ZLM_API_AUTH_MODE（环境变量）决定 HTTP API 何时要求 secret：
-//   on（默认，未设置或为空时也是）：始终要求（cookie 登录或 secret），与上游一致。
-//   loopback：TCP 对端是回环地址（127.0.0.0/8、::1）时免 secret，其他来源照旧要求。
-//     用于 ai-box HTTP 网关后面的设备：网关已经登录并只放行管理员，经 127.0.0.1 转发。
-// 其他取值启动失败。
-enum class ApiAuthMode { On, Loopback };
+// ZLM_API_AUTH_MODE: see ApiAuth.h. Set once in installWebApi().
 static ApiAuthMode s_api_auth_mode = ApiAuthMode::On;
-
-static ApiAuthMode parseApiAuthMode(const char *value) {
-    std::string mode = value ? value : "";
-    if (mode.empty() || mode == "on") {
-        return ApiAuthMode::On;
-    }
-    if (mode == "loopback") {
-        return ApiAuthMode::Loopback;
-    }
-    throw std::invalid_argument("ZLM_API_AUTH_MODE must be on or loopback, got '" + mode + "'");
-}
-
-// IPv4-mapped IPv6 loopback is accepted too.
-static bool isLoopbackPeer(const std::string &ip) {
-    return ip.rfind("127.", 0) == 0 || ip == "::1" || ip.rfind("::ffff:127.", 0) == 0;
-}
 
 // The socket's own peer address. HttpSession::get_peer_ip() returns the
 // http.forwarded_ip_header value when that setting is used, and any client can
@@ -833,6 +806,7 @@ template void check_secret<std::string>(toolkit::SockInfo &, mediakit::HttpSessi
  * [AUTO-TRANSLATED:62e68c43]
  */
 void installWebApi() {
+    // Throws std::invalid_argument for an invalid ZLM_API_AUTH_MODE; main() logs it and exits.
     s_api_auth_mode = parseApiAuthMode(std::getenv("ZLM_API_AUTH_MODE"));
     if (s_api_auth_mode == ApiAuthMode::Loopback) {
         InfoL << "ZLM_API_AUTH_MODE=loopback: HTTP API callers on loopback addresses need no secret";

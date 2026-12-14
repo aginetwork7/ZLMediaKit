@@ -1,0 +1,59 @@
+/*
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
+// Checks for ZLM_API_AUTH_MODE (server/ApiAuth.h). Exits non-zero on the first failure.
+// Standalone: c++ -std=c++11 -I. tests/test_apiAuth.cpp -o test_apiAuth && ./test_apiAuth
+
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include "../server/ApiAuth.h"
+
+using namespace mediakit;
+
+static int failures = 0;
+
+static void expect(bool ok, const std::string &what) {
+    if (!ok) {
+        ++failures;
+        std::fprintf(stderr, "FAIL %s\n", what.c_str());
+    }
+}
+
+int main() {
+    expect(parseApiAuthMode(nullptr) == ApiAuthMode::On, "unset means on");
+    expect(parseApiAuthMode("") == ApiAuthMode::On, "empty means on");
+    expect(parseApiAuthMode("on") == ApiAuthMode::On, "on");
+    expect(parseApiAuthMode("loopback") == ApiAuthMode::Loopback, "loopback");
+    for (const char *bad : {"off", "LOOPBACK", "Loopback", "true", " loopback", "loopback "}) {
+        bool threw = false;
+        try {
+            parseApiAuthMode(bad);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        expect(threw, std::string("rejects '") + bad + "'");
+    }
+
+    for (const char *ip : {"127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1"}) {
+        expect(isLoopbackPeer(ip), std::string("loopback ") + ip);
+    }
+    for (const char *ip : {"", "10.0.0.1", "128.0.0.1", "1127.0.0.1", "192.168.2.50", "::2", "::ffff:10.0.0.1", "fe80::1"}) {
+        expect(!isLoopbackPeer(ip), std::string("not loopback ") + ip);
+    }
+
+    if (failures) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return EXIT_FAILURE;
+    }
+    std::printf("test_apiAuth: all checks passed\n");
+    return EXIT_SUCCESS;
+}

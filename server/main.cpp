@@ -470,7 +470,21 @@ int start_main(int argc,char *argv[]) {
         uint16_t srtPort = mINI::Instance()[SRT::kPort];
 #endif //defined(ENABLE_SRT)
 
-        installWebApi();
+        try {
+            // Reads ZLM_API_AUTH_MODE and throws on an invalid value: log why and exit
+            // instead of letting the exception reach std::terminate unlogged.
+            installWebApi();
+        } catch (std::exception &ex) {
+            ErrorL << "Start http api failed: " << ex.what();
+            std::cerr << "Start http api failed: " << ex.what() << std::endl;
+            sleep(1);
+#if !defined(_WIN32)
+            if (pid != getpid() && kill_parent_if_failed) {
+                kill(pid, SIGINT);
+            }
+#endif
+            return -1;
+        }
 #if defined(ENABLE_MP4)
         MP4Recorder::recoverOrphanRecordings();
 #endif

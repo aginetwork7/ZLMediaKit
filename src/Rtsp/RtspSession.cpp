@@ -1080,9 +1080,15 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
         // 打码流不支持组播：组播按请求地址的原始流发送，而且在 PLAY 的打码准入之前就开始发，会把原始画面发到整个网段
         // Masked streams refuse multicast: multicast sends the raw stream of the requested url, and starts before the
         // masking admission at PLAY, which would send raw pictures to the whole network segment
+        // 按请求（mask=true）判断，不只看打码流还在不在：DESCRIBE 后打码流可能已经回收（playWaitSec 内没人 PLAY），
+        // 这时组播会落到请求地址的原始流上
+        // Judged by the request (mask=true), not only by the masked stream still being there: it may have been
+        // reclaimed after DESCRIBE (nobody played it within playWaitSec), and multicast would then fall back to the
+        // raw stream of the requested url
         auto play_src = _play_src.lock();
-        if (rtpType == Rtsp::RTP_MULTICAST && play_src && MaskSource::isMaskedStream(*play_src)) {
-            WarnP(this) << "mask: multicast refused for masked stream " << play_src->getMediaTuple().shortUrl();
+        const bool masked_request = MaskRequest::parse(_media_info.params).enabled || (play_src && MaskSource::isMaskedStream(*play_src));
+        if (rtpType == Rtsp::RTP_MULTICAST && masked_request) {
+            WarnP(this) << "mask: multicast refused for masked request " << _media_info.shortUrl();
             send_UnsupportedTransport();
             throw SockException(Err_shutdown, "multicast refused for a masked stream");
         }

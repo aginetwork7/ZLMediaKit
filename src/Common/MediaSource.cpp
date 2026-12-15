@@ -567,7 +567,13 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
 #ifdef ENABLE_MP4
     // replay: stream id 命中 replay 规则时创建独立会话; 放到 WorkThreadPool 执行，避免阻塞请求方 poller
     // 上挂载的其它连接；完成后切回原 poller，保持 NoticeCenter/Session 线程模型一致。
-    if (retry && RtspReplaySourceFactory::validateStreamKey(info.stream)) {
+    // 只认回放 app（replayAppName）下的回放地址：其他 app 下同样形状的 stream id 不能当回放打开。只能播 ext
+    // 的附加账号请求 ext/<摄像头>/<通道>/s<码流>/b<开始>/e<结束> 时，否则会拿到本机摄像头的录像
+    // Only replay urls of the replay app (replayAppName): a stream id of the same shape under another app is not
+    // opened as a replay, else an extra account limited to ext asking for ext/<camera>/<channel>/s<n>/b<begin>/e<end>
+    // would get this device's camera recordings
+    GET_CONFIG(string, replay_app_name, Rtsp::kReplayAppName);
+    if (retry && info.app == replay_app_name && RtspReplaySourceFactory::validateStreamKey(info.stream)) {
         auto poller = session->getPoller();
         auto schema = info.schema;
         auto vhost = info.vhost;

@@ -79,7 +79,9 @@ jobs:
           cache-to: |
             type=gha,scope=zlm-linux-arm64-release,mode=max
             type=registry,ref=${{ vars.IMAGES_REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
-          platforms: linux/arm64
+          # amd64 在 arm runner 上由 QEMU 模拟编译，比 arm64 慢很多，一次推出多架构 manifest
+          # amd64 is cross-built under QEMU on the arm runner, much slower than arm64; one push, one multi-arch manifest
+          platforms: linux/arm64,linux/amd64
 
       # Sign the resulting Docker image digest except on PRs.
       # This will only write to the public Rekor transparency log when the Docker

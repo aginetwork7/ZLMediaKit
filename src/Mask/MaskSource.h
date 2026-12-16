@@ -84,6 +84,11 @@ public:
     // PLAY 前调用：确保打码流的 edge-mask 会话已建立 / Called before PLAY: make sure the edge-mask session is up
     static Acquire acquire(const MediaSource &play_src, const toolkit::EventPoller::Ptr &caller, AcquireCB cb);
 
+    // SETUP 时调用：观看端还在握手，“没人播放就回收”（playWaitSec）重新计时；play_src 不是打码流时什么都不做
+    // Called at SETUP: the viewer is still shaking hands, so the never-played reclaim (playWaitSec) starts over; does
+    // nothing when play_src is not a masked stream
+    static void keepWaiting(const MediaSource &play_src);
+
     // PLAY 带 Scale / Speed 时调用：先问引擎（SPEED，等 SPEED_ACK），cb 在 caller 线程回调；ok 时调用方再执行
     // play_src->speed()，打码会话在那里切到新 epoch。play_src 不是打码流时返回 false 且不回调
     // Called when PLAY carries Scale / Speed: ask the engine first (SPEED, wait for SPEED_ACK); cb runs on caller.
@@ -144,6 +149,8 @@ private:
     bool seekLocalReplay(const MediaSource::Ptr &src, uint32_t stamp);
     void applySourcePause();
     void startPlayWaitTimer();
+    // 还没人播放过时重新计时 / Starts the wait over while nobody has played it yet
+    void restartPlayWaitTimer();
     void shutdown(const std::string &reason);
     Json::Value buildOpenRequest() const;
 

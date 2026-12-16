@@ -245,6 +245,12 @@ void MaskSource::findAsync(const MediaInfo &info, const MaskRequest &req, const 
                 }
                 lock_guard<mutex> lck(s_mtx);
                 s_sources[out.shortUrl()] = mask;
+            } else {
+                // 又有 DESCRIBE 用到它：重新等 PLAY。拉流端会先探测一次再正式连接，网络慢时从第一次 DESCRIBE 到 PLAY
+                // 可能超过 playWaitSec
+                // Another DESCRIBE uses it: wait for PLAY anew. Pullers probe before they really connect, and on a slow
+                // network the first DESCRIBE can be more than playWaitSec ahead of the PLAY
+                mask->restartPlayWaitTimer();
             }
             // 打码流在源流全部 track 就绪后才注册：回放源要读到关键帧才就绪，GOP 长（实测 30 秒）的摄像头会超过 3 秒，
             // 所以按普通流的等待上限 general.maxStreamWaitMS 等。只认这个 MaskSource 自己生成的流，同名的其他流一律不给
@@ -307,6 +313,13 @@ MaskSource::Acquire MaskSource::acquire(const MediaSource &play_src, const Event
     }
     mask->_poller->async([mask, caller, cb]() { mask->activate(caller, cb); });
     return Acquire::kPending;
+}
+
+void MaskSource::keepWaiting(const MediaSource &play_src) {
+    auto mask = lookup(play_src.getMediaTuple().shortUrl());
+    if (mask && mask->ownsOutput(play_src)) {
+        mask->_poller->async([mask]() { mask->restartPlayWaitTimer(); });
+    }
 }
 
 bool MaskSource::requestSpeed(const MediaSource &play_src, float speed, const EventPoller::Ptr &caller, SpeedCB cb) {
@@ -530,6 +543,8 @@ bool MaskSource::attachSource(bool use_gop) {
 }
 
 void MaskSource::activate(const EventPoller::Ptr &caller, AcquireCB cb) {
+    // PLAY 到了：等引擎建会话期间不按没人播放回收 / PLAY is here: not reclaimed as never played while the engine opens
+    restartPlayWaitTimer();
     switch (_state) {
         case State::kActive:
             caller->async([cb]() { cb(true, ""); });
@@ -887,6 +902,12 @@ void MaskSource::startPlayWaitTimer() {
         }
         return 0;
     });
+}
+
+void MaskSource::restartPlayWaitTimer() {
+    if (_state != State::kClosed && !_played) {
+        startPlayWaitTimer();
+    }
 }
 
 void MaskSource::shutdown(const string &reason) {

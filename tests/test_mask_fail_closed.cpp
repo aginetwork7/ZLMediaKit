@@ -51,6 +51,7 @@ int main() {
 #include "Network/Session.h"
 #include "Network/TcpServer.h"
 #include "Poller/EventPoller.h"
+#include "Record/MP4Muxer.h"
 #include "Rtsp/RtspMediaSource.h"
 #include "Rtsp/RtspMuxer.h"
 #include "Rtsp/RtspPlayer.h"
@@ -1541,11 +1542,139 @@ void testRtspSession(const string &path) {
         auto seek_ok = client.request("PLAY", url, session_hdr + "Range: npt=10.000-\r\n");
         CHECK_TRUE(RtspTestClient::status(seek_ok) == 200 && replay.events->position >= 10000);
     }
+    {
+        // 网络慢：握手总共超过 playWaitSec，但每一步之间没超过，打码流一直等到 PLAY；之后没人再请求就照常回收
+        // A slow network: the handshake takes longer than playWaitSec in total but no single step does, so the masked
+        // stream waits for the PLAY; once nobody asks for it any more it is reclaimed as before
+        setConfig(Mask::kPlayWaitSec, "2");
+        FakeEngine engine(path, echoMasked);
+        TestSource live("live", "rtsp_slow");
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/live/rtsp_slow?mask=true";
+        {
+            RtspTestClient probe(port);
+            CHECK_TRUE(RtspTestClient::status(probe.request("DESCRIBE", url, "Accept: application/sdp\r\n")) == 200);
+        }
+        sleepMS(1300);
+        RtspTestClient client(port);
+        auto sdp = client.request("DESCRIBE", url, "Accept: application/sdp\r\n");
+        CHECK_TRUE(RtspTestClient::status(sdp) == 200);
+        auto base = RtspTestClient::header(sdp, "Content-Base");
+        auto pos = sdp.find("a=control:", sdp.find("m=video"));
+        auto control = pos == string::npos ? string() : sdp.substr(pos + 10, sdp.find("\r\n", pos) - pos - 10);
+        sleepMS(1300);
+        auto setup = client.request("SETUP", control.find("rtsp://") == 0 ? control : base + control, "Transport: " + tcp + "\r\n");
+        CHECK_TRUE(RtspTestClient::status(setup) == 200);
+        sleepMS(1300);
+        CHECK_TRUE(RtspTestClient::status(client.request("PLAY", url, "Session: " + RtspTestClient::header(setup, "Session") + "\r\n")) == 200);
+
+        TestSource idle("live", "rtsp_idle");
+        RtspTestClient left(port);
+        CHECK_TRUE(RtspTestClient::status(left.request("DESCRIBE", "rtsp://127.0.0.1:" + to_string(port) + "/live/rtsp_idle?mask=true", "Accept: application/sdp\r\n")) == 200);
+        CHECK_TRUE(maskedGone(idle, 4000));
+        setConfig(Mask::kPlayWaitSec, "60");
+    }
     server = nullptr;
     NoticeCenter::Instance().delListener(&auth_tag);
 }
 
 } // namespace
+
+// 写一个录像分片：H.264（每 25 帧一个关键帧）加 G.711 音频，每 40 毫秒一帧
+// Write a recording segment: H.264 (a key frame every 25 pictures) plus G.711 audio, one of each every 40 ms
+void writeSegment(const string &file, int duration_ms, int first_seq) {
+    MP4Muxer muxer;
+    muxer.openMP4(file);
+    muxer.addTrack(make_shared<H264Track>(kSps, kPps));
+    muxer.addTrack(make_shared<G711Track>(CodecG711A, 8000, 1, 16));
+    const string audio(320, '\x55');
+    for (int dts = 0, n = 0; dts < duration_ms; dts += 40, ++n) {
+        const bool key = n % 25 == 0;
+        auto picture = (key ? kRawIdr : kRawP) + "#" + to_string(first_seq + n) + "#";
+        vector<const string *> nals { &picture };
+        if (key) {
+            nals = { &kSps, &kPps, &picture };
+        }
+        for (auto *nal : nals) {
+            muxer.inputFrame(Frame::getCacheAbleFrame(Factory::getFrameFromPtr(CodecH264, nal->data(), nal->size(), dts, dts)));
+        }
+        muxer.inputFrame(Frame::getCacheAbleFrame(Factory::getFrameFromPtr(CodecG711A, audio.data(), audio.size(), dts, dts)));
+    }
+    muxer.closeMP4();
+}
+
+// 回放遇到录像空洞：跳到下一个分片继续，打码流不断开，空洞两侧的画面都送进引擎、都打码输出
+// A replay meets a recording gap: it skips to the next segment and goes on; the masked stream stays up and the
+// pictures on both sides of the gap reach the engine and come out masked
+void testReplayGap(const EventPoller::Ptr &poller, const string &path) {
+    setConfig(Mask::kStallTimeoutMS, "2000");
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+    GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+    auto prefix = "/tmp/zlm_mask_gap_" + to_string(getpid());
+    const string files[] = { prefix + "_0.mp4", prefix + "_1.mp4" };
+    static constexpr uint64_t kBegin = 1797404648000ULL;
+    static constexpr int kSegmentMS = 3000;
+    static constexpr uint64_t kGapMS = 246000;
+    writeSegment(files[0], kSegmentMS, 0);
+    writeSegment(files[1], kSegmentMS * 2, 1000);
+    {
+        RtspReplayCatalogResult catalog;
+        auto add = [&](const string &file, uint64_t begin, uint64_t duration) {
+            RtspReplaySegment segment;
+            segment._file_path = file;
+            segment._begin_at_ms = begin;
+            segment._end_at_ms = begin + duration;
+            segment._duration_ms = duration;
+            catalog._segments.push_back(segment);
+        };
+        const uint64_t second = kBegin + kSegmentMS + kGapMS;
+        add(files[0], kBegin, kSegmentMS);
+        add(files[1], second, kSegmentMS * 2);
+        catalog._window_begin_at_ms = kBegin;
+        catalog._window_end_at_ms = second + kSegmentMS * 2;
+
+        FakeEngine engine(path, echoMasked);
+        ProtocolOption option;
+        option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
+        MediaTuple tuple { DEFAULT_VHOST, replay_app, "dev4/ch1/main/sid_eeee", "" };
+        auto reader = make_shared<RtspReplayReader>(tuple, catalog, option);
+        CHECK_TRUE(reader->start());
+        auto find = [&]() { return MediaSource::find(RTSP_SCHEMA, tuple.vhost, tuple.app, tuple.stream, false); };
+        CHECK_TRUE(waitUntil([&]() { return find() != nullptr; }, 3000));
+        auto src = find();
+        auto st = make_shared<FindState>();
+        if (src) {
+            MaskSource::findAsync(MediaInfo("rtsp://127.0.0.1/" + tuple.app + "/" + tuple.stream + "?mask=true"), MaskRequest::parse("mask=true"), src, session,
+                                  [st](const MediaSource::Ptr &found) {
+                                      st->result = found;
+                                      st->done = true;
+                                  });
+        }
+        src = nullptr;
+        auto masked = waitFound(st);
+        st->result = nullptr;
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            OutputWatcher out(masked, poller);
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            auto after = [&]() {
+                int n = 0;
+                for (auto &pic : sentPictures(engine)) {
+                    n += pic.seq >= 1000;
+                }
+                return n;
+            };
+            CHECK_TRUE(waitUntil([&]() { return after() >= 100; }, 12000));
+            auto dts = out.takeDts();
+            CHECK_TRUE(!dts.empty() && dts.back() >= kSegmentMS + kGapMS);
+            CHECK_TRUE(out.raw() == 0);
+        }
+        reader->stop();
+    }
+    for (auto &file : files) {
+        ::unlink(file.data());
+    }
+    setConfig(Mask::kStallTimeoutMS, "10000");
+}
 
 int main() {
     // 对端断开后再写不能让进程退出 / Writing after the peer closed must not kill the process
@@ -1569,6 +1698,7 @@ int main() {
     testMaskSource(poller, path);
     testLiveBacklog(poller, path);
     testMaskedPlayback(poller, path);
+    testReplayGap(poller, path);
     testRtspSession(path);
 
     if (g_failed) {

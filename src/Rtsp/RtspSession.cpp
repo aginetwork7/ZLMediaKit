@@ -1044,6 +1044,9 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
         //已经初始化过该Track
         throw SockException(Err_shutdown, "can not setup one track twice");
     }
+    if (auto play_src = _play_src.lock()) {
+        MaskSource::keepWaiting(*play_src);
+    }
 
     static auto getRtpTypeStr = [](const int type) {
         switch (type)

@@ -102,6 +102,7 @@ const string kStreamNoneReaderDelayMS = GENERAL_FIELD "streamNoneReaderDelayMS";
 const string kMaxStreamWaitTimeMS = GENERAL_FIELD "maxStreamWaitMS";
 const string kEnableVhost = GENERAL_FIELD "enableVhost";
 const string kResetWhenRePlay = GENERAL_FIELD "resetWhenRePlay";
+const string kDropFrozenAudio = GENERAL_FIELD "dropFrozenAudio";
 const string kMergeWriteMS = GENERAL_FIELD "mergeWriteMS";
 const string kCheckNvidiaDev = GENERAL_FIELD "check_nvidia_dev";
 const string kEnableFFmpegLog = GENERAL_FIELD "enable_ffmpeg_log";
@@ -119,6 +120,7 @@ static onceToken token([]() {
     mINI::Instance()[kMaxStreamWaitTimeMS] = 15 * 1000;
     mINI::Instance()[kEnableVhost] = 0;
     mINI::Instance()[kResetWhenRePlay] = 1;
+    mINI::Instance()[kDropFrozenAudio] = 1;
     mINI::Instance()[kMergeWriteMS] = 0;
     mINI::Instance()[kMediaServerId] = makeRandStr(16);
     mINI::Instance()[kCheckNvidiaDev] = 1;
@@ -279,6 +281,27 @@ static onceToken token([]() {
     mINI::Instance()[kReplayAppName] = "replay";
 });
 } // namespace Rtsp
+
+// //////////打码（edge-mask）配置///////////
+// //////////Privacy mask (edge-mask) Configuration///////////
+namespace Mask {
+#define MASK_FIELD "mask."
+const string kEnable = MASK_FIELD "enable";
+const string kSocketPath = MASK_FIELD "socketPath";
+const string kPlayWaitSec = MASK_FIELD "playWaitSec";
+const string kOpenTimeoutMS = MASK_FIELD "openTimeoutMS";
+const string kStallTimeoutMS = MASK_FIELD "stallTimeoutMS";
+const string kMaxPendingFrames = MASK_FIELD "maxPendingFrames";
+
+static onceToken token([]() {
+    mINI::Instance()[kEnable] = 1;
+    mINI::Instance()[kSocketPath] = "/opt/media/edge-mask/edge-mask.sock";
+    mINI::Instance()[kPlayWaitSec] = 10;
+    mINI::Instance()[kOpenTimeoutMS] = 5000;
+    mINI::Instance()[kStallTimeoutMS] = 10000;
+    mINI::Instance()[kMaxPendingFrames] = 60;
+});
+} // namespace Mask
 
 // //////////RTMP服务器配置///////////  [AUTO-TRANSLATED:8de6f41f]
 // //////////RTMP Server Configuration///////////

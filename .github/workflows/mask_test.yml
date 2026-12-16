@@ -1,0 +1,34 @@
+name: Mask test
+
+# 打码 fail-closed 自测（tests/test_mask_fail_closed.cpp）：假的 edge-mask 驱动 MaskEngineClient 和 MaskSource，
+# 验证任何失败都只会失败或关闭打码流、打码流的画面只来自引擎输出
+# Fail-closed self-test of masking (tests/test_mask_fail_closed.cpp): a fake edge-mask drives MaskEngineClient and
+# MaskSource, checking that every failure only fails or closes the masked stream and that its pictures come from
+# engine output only
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test_mask_fail_closed:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: 下载submodule源码
+      run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
+
+    - name: 安装依赖
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libssl-dev
+
+    - name: 编译
+      run: |
+        cmake -S . -B linux_build -DCMAKE_BUILD_TYPE=Release -DENABLE_TESTS=ON -DENABLE_WEBRTC=OFF -DENABLE_SRT=OFF \
+          -DENABLE_API=OFF -DENABLE_PYTHON=OFF -DENABLE_FFMPEG=OFF -DENABLE_SERVER=OFF -DENABLE_PLAYER=OFF
+        cmake --build linux_build --target test_mask_fail_closed -j $(nproc)
+
+    - name: 运行
+      run: ./release/linux/Release/test_mask_fail_closed

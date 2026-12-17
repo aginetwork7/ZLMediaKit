@@ -230,9 +230,9 @@ bool checkArgs(Args &args, const Key &key, const KeyTypes &...keys) {
         throw InvalidArgsException("Required parameter missed: " #__VA_ARGS__); \
     }
 
-// 检查http参数中是否附带secret密钥；127.0.0.1同样检查，除非设置ZLM_API_AUTH_MODE=loopback（见ApiAuth.h）
+// 检查http参数中是否附带secret密钥；127.0.0.1同样检查，除非设置ZLM_API_AUTH_MODE=loopback或off（见ApiAuth.h）
 // Check whether the http parameters contain the secret key; 127.0.0.1 is checked too unless
-// ZLM_API_AUTH_MODE=loopback (see ApiAuth.h)
+// ZLM_API_AUTH_MODE=loopback or off (see ApiAuth.h)
 // 同时检测是否在ip白名单内  [AUTO-TRANSLATED:d12f963d]
 // Check whether it is in the ip whitelist at the same time
 template <typename T>

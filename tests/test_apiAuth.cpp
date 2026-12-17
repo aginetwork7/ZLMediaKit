@@ -33,7 +33,8 @@ int main() {
     expect(parseApiAuthMode("") == ApiAuthMode::On, "empty means on");
     expect(parseApiAuthMode("on") == ApiAuthMode::On, "on");
     expect(parseApiAuthMode("loopback") == ApiAuthMode::Loopback, "loopback");
-    for (const char *bad : {"off", "LOOPBACK", "Loopback", "true", " loopback", "loopback "}) {
+    expect(parseApiAuthMode("off") == ApiAuthMode::Off, "off");
+    for (const char *bad : {"OFF", "Off", "LOOPBACK", "Loopback", "true", "false", "0", " loopback", "loopback ", "off "}) {
         bool threw = false;
         try {
             parseApiAuthMode(bad);

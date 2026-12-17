@@ -20,7 +20,9 @@ namespace mediakit {
 //   on (default, also when unset or empty): always (cookie login or secret), as upstream.
 //   loopback: a caller whose socket peer is a loopback address (127.0.0.0/8, ::1) is let
 //     through without it; every other caller still needs it.
-// Any other value is rejected (startup fails).
+//   off: no caller needs it (development only; logged as a warning at startup).
+// Any other value is rejected (startup fails). The ip whitelist (http.allow_ip_range)
+// applies in every mode.
 // Trust boundary: loopback trusts every process on the host, not only the ai-box gateway
 // (other host-network containers, any same-host reverse proxy, anything that can be made
 // to send a local request). Enable it only where the gateway, which logs its own users in,
@@ -28,9 +30,10 @@ namespace mediakit {
 // ZLM_API_AUTH_MODE（环境变量）决定 HTTP API 何时要求 secret：
 //   on（默认，未设置或为空时也是）：始终要求（cookie 登录或 secret），与上游一致。
 //   loopback：socket 对端是回环地址（127.0.0.0/8、::1）时免 secret，其他来源照旧要求。
-// 其他取值启动失败。loopback 信任本机所有进程（host 网络的容器、本机的反向代理等），
+//   off：所有来源都不要 secret（只用于开发，启动时打警告）。
+// 其他取值启动失败。三种模式下 ip 白名单（http.allow_ip_range）都照常生效。loopback 信任本机所有进程（host 网络的容器、本机的反向代理等），
 // 只在唯一经回环转发远程请求的是自带登录的 ai-box 网关时开启。
-enum class ApiAuthMode { On, Loopback };
+enum class ApiAuthMode { On, Loopback, Off };
 
 inline ApiAuthMode parseApiAuthMode(const char *value) {
     std::string mode = value ? value : "";
@@ -40,7 +43,10 @@ inline ApiAuthMode parseApiAuthMode(const char *value) {
     if (mode == "loopback") {
         return ApiAuthMode::Loopback;
     }
-    throw std::invalid_argument("ZLM_API_AUTH_MODE must be on or loopback, got '" + mode + "'");
+    if (mode == "off") {
+        return ApiAuthMode::Off;
+    }
+    throw std::invalid_argument("ZLM_API_AUTH_MODE must be on, loopback or off, got '" + mode + "'");
 }
 
 // ip is the socket's own peer address as text; IPv4-mapped IPv6 loopback counts too.

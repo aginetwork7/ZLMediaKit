@@ -759,6 +759,9 @@ void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &he
     if (!HttpFileManager::isIPAllowed(ip)) {
         throw AuthException("Your ip is not allowed to access the service.");
     }
+    if (s_api_auth_mode == ApiAuthMode::Off) {
+        return;
+    }
     if (s_api_auth_mode == ApiAuthMode::Loopback && isLoopbackPeer(socketPeerIp(sender))) {
         return;
     }
@@ -810,6 +813,8 @@ void installWebApi() {
     s_api_auth_mode = parseApiAuthMode(std::getenv("ZLM_API_AUTH_MODE"));
     if (s_api_auth_mode == ApiAuthMode::Loopback) {
         InfoL << "ZLM_API_AUTH_MODE=loopback: HTTP API callers on loopback addresses need no secret";
+    } else if (s_api_auth_mode == ApiAuthMode::Off) {
+        WarnL << "ZLM_API_AUTH_MODE=off: the HTTP API asks no caller for the secret; development only";
     }
     addHttpListener();
 

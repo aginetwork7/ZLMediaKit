@@ -130,7 +130,7 @@ if ! "${DOCKER_BIN}" image inspect "${UBUNTU_IMAGE}" >/dev/null 2>&1; then
 fi
 
 if ! "${DOCKER_BIN}" image inspect "${BUILD_IMAGE}" >/dev/null 2>&1 || \
-  ! "${DOCKER_BIN}" run --rm --entrypoint /bin/bash "${BUILD_IMAGE}" -lc 'cmake --version >/dev/null 2>&1 && make --version >/dev/null 2>&1 && g++ --version >/dev/null 2>&1 && python3-config --includes >/dev/null 2>&1 && test -f /usr/include/python3.12/Python.h && ping -V >/dev/null 2>&1 && netstat -h >/dev/null 2>&1'; then
+  ! "${DOCKER_BIN}" run --rm --entrypoint /bin/bash "${BUILD_IMAGE}" -lc 'cmake --version >/dev/null 2>&1 && make --version >/dev/null 2>&1 && g++ --version >/dev/null 2>&1 && python3-config --includes >/dev/null 2>&1 && test -f /usr/include/python3.12/Python.h && test -f /usr/local/openssl/lib/libssl.a && ping -V >/dev/null 2>&1 && netstat -h >/dev/null 2>&1'; then
   echo "Build tools image missing or incomplete. Building: ${BUILD_IMAGE}"
   "${DOCKER_BIN}" build \
     --pull=false \
@@ -151,7 +151,7 @@ echo "[1/4] Build Linux binary in container via bind mount (${PLATFORM}, MODEL=$
   -v "${ROOT_DIR}:/workspace" \
   -w /workspace \
   "${BUILD_IMAGE}" \
-  /bin/bash -lc "set -euo pipefail; mkdir -p '/workspace/${LINUX_BUILD_DIR_REL}' '/workspace/${LOCAL_RELEASE_DIR_REL}' && cd '/workspace/${LINUX_BUILD_DIR_REL}' && cmake -DENABLE_PYTHON=true -DCMAKE_BUILD_TYPE='${MODEL}' -DENABLE_WEBRTC=true -DENABLE_FFMPEG=true -DENABLE_TESTS=false -DENABLE_API=false /workspace && make -j \$(nproc) && cp '/workspace/release/linux/${MODEL}/MediaServer' '/workspace/${LOCAL_RELEASE_DIR_REL}/MediaServer' && cp '/workspace/release/linux/${MODEL}/config.media.ini' '/workspace/${LOCAL_RELEASE_DIR_REL}/config.media.ini'"
+  /bin/bash -lc "set -euo pipefail; mkdir -p '/workspace/${LINUX_BUILD_DIR_REL}' '/workspace/${LOCAL_RELEASE_DIR_REL}' && cd '/workspace/${LINUX_BUILD_DIR_REL}' && cmake -DOPENSSL_ROOT_DIR=/usr/local/openssl -DOPENSSL_USE_STATIC_LIBS=TRUE -DENABLE_PYTHON=true -DCMAKE_BUILD_TYPE='${MODEL}' -DENABLE_WEBRTC=true -DENABLE_FFMPEG=true -DENABLE_TESTS=false -DENABLE_API=false /workspace && make -j \$(nproc) && cp '/workspace/release/linux/${MODEL}/MediaServer' '/workspace/${LOCAL_RELEASE_DIR_REL}/MediaServer' && cp '/workspace/release/linux/${MODEL}/config.media.ini' '/workspace/${LOCAL_RELEASE_DIR_REL}/config.media.ini'"
 
 echo "[2/4] Collect required runtime artifacts..."
 mkdir -p "${TMP_CONTEXT}/release/linux/${MODEL}"

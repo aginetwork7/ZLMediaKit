@@ -145,10 +145,12 @@ jobs:
           cache-from: type=gha,scope=zlm-linux-arm64-release
           platforms: linux/arm64
 
+      # --entrypoint 不能省：镜像的 ENTRYPOINT 是 docker-entrypoint.sh，不加的话
+      # "openssl version" 会被当成 MediaServer 的参数传进去，脚本先因为缺环境变量退出
       - name: 镜像里的 OpenSSL 版本
         run: |
           set -eux
-          got=$(docker run --rm zlmediakit:pr-${{ matrix.name }} openssl version)
+          got=$(docker run --rm --entrypoint openssl zlmediakit:pr-${{ matrix.name }} version)
           echo "$got"
           echo "$got" | grep -q "OpenSSL ${{ matrix.openssl_version }} "
 

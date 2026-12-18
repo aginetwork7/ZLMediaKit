@@ -26,24 +26,30 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
          apt-get autoremove -y && \
          apt-get clean -y
 
-# OpenSSL ≥3.5 自己编，静态链进 MediaServer。
+# OpenSSL 自己编，静态链进 MediaServer。
 # 为什么不用发行版的：ubuntu:24.04 带的是 OpenSSL 3.0.13，TLS 默认组表里没有 X25519MLKEM768
 # ——混合后量子密钥交换是从 3.5.0 才进默认组表的。ZLM 和 ZLToolKit 都不调用
 # SSL_CTX_set1_groups_list / set1_curves_list，组表完全跟链进去的 OpenSSL 走，所以换库即可，
 # 代码一行不用改。
 #
+# 默认 4.1.1：设备和云端用同一个镜像（主人 12-18 定）。DTLS 1.3 只有 OpenSSL 4.1.0+ 才有，
+# 云端 SFU 要靠它；设备那份虽然用不上 DTLS（config.media.ini 里 [rtc] port/tcpPort 都是 0），
+# 但同一个镜像省掉一条构建线和一份安全更新。
+#
+# 4.1 不是 LTS，官方支持到 2027-11-23（对照 3.5 LTS 到 2030-04-08），到期前必须跟一个大版本。
+# 这件事要有人盯着，不能等它过期。
+#
 # OPENSSL_VERSION 和 OPENSSL_SHA256 必须成对修改：校验和是按版本固定的，只改一个会在
 # sha256sum -c 这一步直接失败。校验和取自官方 release 的 openssl-<版本>.tar.gz.sha256。
-#   设备镜像（MEDIA_CONFIG_TYPE=media）：3.5.x LTS，官方支持到 2030-04-08，不做 DTLS，够用。
-#   云端 SFU 镜像要 DTLS 1.3（只有 4.1.0+ 才有）时另外构建一次：
-#     --build-arg OPENSSL_VERSION=4.1.1 \
-#     --build-arg OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
-#   注意 4.1 不是 LTS，官方只支持到 2027-11-23。
+# 要退回 3.5 LTS（4.1 出问题时的退路）：
+#   --build-arg OPENSSL_VERSION=3.5.10 \
+#   --build-arg OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+# 这条退路在 CI 的 build-pr 矩阵里一直编着，不会烂掉。
 #
 # --libdir=lib：OpenSSL 在部分 Linux 目标上会自己选 lib64，写死成 lib 才能让下面的
 # --with-openssl-dir 和 OPENSSL_ROOT_DIR 都找得到。
-ARG OPENSSL_VERSION=3.5.10
-ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+ARG OPENSSL_VERSION=4.1.1
+ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
 ARG OPENSSL_PREFIX=/usr/local/openssl
 RUN cd /tmp && \
     wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \

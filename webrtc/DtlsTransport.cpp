@@ -244,11 +244,15 @@ namespace RTC
         }
 
         // Set certificate fields.
-        certName = X509_get_subject_name(certificate);
+        // OpenSSL 4.0 起 X509_get_subject_name() 返回 const X509_NAME*，不能再像原来那样
+        // 拿着它就地往证书的 subject 里加字段。改成自己建一个 name 填好再设进去：
+        // X509_set_subject_name / X509_set_issuer_name 都是拷贝，所以这个 name 归我们自己释放。
+        // 这个写法在 OpenSSL 3.x 和 4.x 上都成立，产出的证书和原来一样。
+        certName = X509_NAME_new();
 
         if (!certName)
         {
-            LOG_OPENSSL_ERROR("X509_get_subject_name() failed");
+            LOG_OPENSSL_ERROR("X509_NAME_new() failed");
 
             goto error;
         }
@@ -257,6 +261,15 @@ namespace RTC
           certName, "O", MBSTRING_ASC, reinterpret_cast<const uint8_t*>(subject.c_str()), -1, -1, 0);
         X509_NAME_add_entry_by_txt(
           certName, "CN", MBSTRING_ASC, reinterpret_cast<const uint8_t*>(subject.c_str()), -1, -1, 0);
+
+        ret = X509_set_subject_name(certificate, certName);
+
+        if (ret == 0)
+        {
+            LOG_OPENSSL_ERROR("X509_set_subject_name() failed");
+
+            goto error;
+        }
 
         // It is self-signed so set the issuer name to be the same as the subject.
         ret = X509_set_issuer_name(certificate, certName);
@@ -278,9 +291,14 @@ namespace RTC
             goto error;
         }
 
+        X509_NAME_free(certName);
+
         return;
 
     error:
+
+        if (certName)
+            X509_NAME_free(certName);
 
         if (ecKey)
             EC_KEY_free(ecKey);

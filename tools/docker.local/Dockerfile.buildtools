@@ -14,11 +14,11 @@ RUN apt-get update && \
     apt-get clean -y && \
     rm -rf /var/lib/apt/lists/*
 
-# 和生产 dockerfile 保持一致：自己编 OpenSSL ≥3.5 静态链。
+# 和生产 dockerfile 保持一致：自己编 OpenSSL 静态链，默认版本也要一致。
 # ubuntu:24.04 自带的是 3.0.13，TLS 默认组表里没有 X25519MLKEM768（3.5.0 起才有）。
-# 两个 ARG 必须成对修改，改法和校验和来源见仓库根目录的 dockerfile。
-ARG OPENSSL_VERSION=3.5.10
-ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+# 两个 ARG 必须成对修改，改法、退回 3.5 的办法和校验和来源都见仓库根目录的 dockerfile。
+ARG OPENSSL_VERSION=4.1.1
+ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
 ARG OPENSSL_PREFIX=/usr/local/openssl
 RUN apt-get update && \
     DEBIAN_FRONTEND="noninteractive" apt-get install -y --no-install-recommends wget && \

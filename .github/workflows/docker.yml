@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  pull_request:
 
 env:
   # Target registry from repository variables (for example AWS ECR)
@@ -12,6 +13,8 @@ env:
 
 jobs:
   build:
+    # 只在打 tag 时跑。上面的 on 里加了 pull_request，不限定事件类型的话每个 PR 都会推生产 ECR。
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -90,3 +93,93 @@ jobs:
 #        # This step uses the identity token to provision an ephemeral certificate
 #        # against the sigstore community Fulcio instance.
 #        run: cosign sign ${{ steps.meta.outputs.tags }}@${{ steps.build-and-push.outputs.digest }}
+
+  # PR 上只构建、不推，并在构建出来的镜像里验证 OpenSSL。
+  # 为什么要有这个 job：上面那个 build 只在打 tag 时跑，而且直接推生产 registry，
+  # 所以在这之前没有任何地方能证明 dockerfile 改完还编得过。
+  build-pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 设备镜像（MEDIA_CONFIG_TYPE=media）：OpenSSL 3.5 LTS，官方支持到 2030-04-08
+          - name: openssl-3.5-lts
+            openssl_version: "3.5.10"
+            openssl_sha256: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+          # 云端 SFU 镜像：OpenSSL 4.1，DTLS 1.3 只有 4.1.0+ 才有。4.1 不是 LTS，支持到 2027-11-23
+          - name: openssl-4.1
+            openssl_version: "4.1.1"
+            openssl_sha256: "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 下载submodule源码
+        run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
+
+      # DTLS 记录切分的回归测试。没有任何外部依赖，直接编直接跑，几秒钟出结果。
+      - name: DTLS 记录切分单元测试
+        run: g++ -std=c++11 -Wall -Werror -o test_dtls_record tests/test_dtls_record.cpp && ./test_dtls_record
+
+      - name: Setup Docker buildx
+        uses: docker/setup-buildx-action@79abd3f86f79a9d68a23c75a09a9a85889262adf
+
+      - name: Build Docker image (${{ matrix.name }})
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a
+        with:
+          context: .
+          file: ./dockerfile
+          push: false
+          load: true
+          tags: zlmediakit:pr-${{ matrix.name }}
+          build-args: |
+            MODEL=Release
+            OPENSSL_VERSION=${{ matrix.openssl_version }}
+            OPENSSL_SHA256=${{ matrix.openssl_sha256 }}
+          # 只读发布构建的缓存，不回写：PR 不该污染发布用的 buildcache
+          cache-from: type=gha,scope=zlm-linux-arm64-release
+          platforms: linux/arm64
+
+      - name: 镜像里的 OpenSSL 版本
+        run: |
+          set -eux
+          got=$(docker run --rm zlmediakit:pr-${{ matrix.name }} openssl version)
+          echo "$got"
+          echo "$got" | grep -q "OpenSSL ${{ matrix.openssl_version }} "
+
+      # 起一个 media 配置的容器（sslport=8449），用镜像自带的 openssl 当客户端去握手。
+      # 客户端必须用镜像里那个：runner 自带的是 OpenSSL 3.0.x，根本不认 X25519MLKEM768。
+      - name: HTTPS 8449 握手验证
+        run: |
+          set -eux
+          docker run -d --name zlm-verify-${{ matrix.name }} \
+            -e MEDIA_CONFIG_TYPE=media \
+            -e MEDIA_SERVICE_HOOK_BASE_URL=http://127.0.0.1:1 \
+            -e MEDIA_SERVER_SECRET=ci-verify-not-a-real-secret \
+            zlmediakit:pr-${{ matrix.name }}
+          for i in $(seq 1 30); do
+            if docker exec zlm-verify-${{ matrix.name }} sh -c 'echo | openssl s_client -connect 127.0.0.1:8449 -brief' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          # tee 会吃掉 s_client 的退出码，所以一律断言输出内容，不靠退出码
+          # 只给 X25519MLKEM768：必须握手成功，并且协商出来的就是它
+          docker exec zlm-verify-${{ matrix.name }} sh -c \
+            'echo | openssl s_client -connect 127.0.0.1:8449 -groups X25519MLKEM768 -brief 2>&1' | tee mlkem.txt
+          grep -q "CONNECTION ESTABLISHED" mlkem.txt
+          grep -qi "X25519MLKEM768" mlkem.txt
+          # 只给 X25519：必须仍然能回退，不能因为上了后量子就把只会传统算法的客户端挡在外面
+          docker exec zlm-verify-${{ matrix.name }} sh -c \
+            'echo | openssl s_client -connect 127.0.0.1:8449 -groups X25519 -brief 2>&1' | tee x25519.txt
+          grep -q "CONNECTION ESTABLISHED" x25519.txt
+          ! grep -qi "MLKEM" x25519.txt
+
+      - name: 收集容器日志
+        if: always()
+        run: docker logs zlm-verify-${{ matrix.name }} 2>&1 | tail -50 || true

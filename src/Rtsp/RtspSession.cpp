@@ -532,6 +532,8 @@ void loadRtspAuthMode() {
     s_rtsp_auth_mode = parseRtspAuthMode(std::getenv("ZLM_RTSP_AUTH_MODE"));
     if (s_rtsp_auth_mode == RtspAuthMode::Off) {
         WarnL << "ZLM_RTSP_AUTH_MODE=off: RTSP players are asked for no account; anyone who reaches the RTSP port can play every stream";
+    } else {
+        InfoL << "ZLM_RTSP_AUTH_MODE=on: RTSP players log in as before (rtsp.authFile or the on_rtsp_realm hook)";
     }
 }
 

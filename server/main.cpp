@@ -477,8 +477,8 @@ int start_main(int argc,char *argv[]) {
             loadRtspAuthMode();
             installWebApi();
         } catch (std::exception &ex) {
-            ErrorL << "Start http api failed: " << ex.what();
-            std::cerr << "Start http api failed: " << ex.what() << std::endl;
+            ErrorL << "Startup failed: " << ex.what();
+            std::cerr << "Startup failed: " << ex.what() << std::endl;
             sleep(1);
 #if !defined(_WIN32)
             if (pid != getpid() && kill_parent_if_failed) {

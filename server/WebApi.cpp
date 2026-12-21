@@ -815,6 +815,8 @@ void installWebApi() {
         InfoL << "ZLM_API_AUTH_MODE=loopback: HTTP API callers on loopback addresses need no secret";
     } else if (s_api_auth_mode == ApiAuthMode::Off) {
         WarnL << "ZLM_API_AUTH_MODE=off: the HTTP API asks no caller for the secret; development only";
+    } else {
+        InfoL << "ZLM_API_AUTH_MODE=on: every HTTP API caller needs the secret";
     }
     addHttpListener();
 

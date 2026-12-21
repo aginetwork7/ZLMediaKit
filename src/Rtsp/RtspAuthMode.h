@@ -45,6 +45,9 @@ inline RtspAuthMode parseRtspAuthMode(const char *value) {
 
 // Reads ZLM_RTSP_AUTH_MODE for every later RTSP session; call once at startup,
 // before the RTSP servers start. Throws std::invalid_argument for an invalid value.
+// Only the MediaServer binary calls it (server/main.cpp). Other hosts, such as
+// the C API's mk_rtsp_server_start, do not read the variable and stay on "on"
+// unless they call this themselves.
 void loadRtspAuthMode();
 
 } // namespace mediakit

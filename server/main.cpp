@@ -26,6 +26,7 @@
 #include "Poller/EventPoller.h"
 #include "Common/config.h"
 #include "Rtsp/RtspSession.h"
+#include "Rtsp/RtspAuthMode.h"
 #include "Rtmp/RtmpSession.h"
 #include "Shell/ShellSession.h"
 #include "Http/WebSocketSession.h"
@@ -471,8 +472,9 @@ int start_main(int argc,char *argv[]) {
 #endif //defined(ENABLE_SRT)
 
         try {
-            // Reads ZLM_API_AUTH_MODE and throws on an invalid value: log why and exit
-            // instead of letting the exception reach std::terminate unlogged.
+            // Read ZLM_API_AUTH_MODE and ZLM_RTSP_AUTH_MODE; both throw on an invalid value:
+            // log why and exit instead of letting the exception reach std::terminate unlogged.
+            loadRtspAuthMode();
             installWebApi();
         } catch (std::exception &ex) {
             ErrorL << "Start http api failed: " << ex.what();

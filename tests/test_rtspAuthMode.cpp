@@ -8,7 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
-// Checks for ZLM_RTSP_AUTH_MODE (src/Rtsp/RtspAuthMode.h). Exits non-zero on the first failure.
+// Checks for ZLM_RTSP_AUTH_MODE (src/Rtsp/RtspAuthMode.h). Runs every check, prints each failure, exits non-zero if any failed.
 // Standalone: c++ -std=c++11 tests/test_rtspAuthMode.cpp -o test_rtspAuthMode && ./test_rtspAuthMode
 
 #include <cstdio>

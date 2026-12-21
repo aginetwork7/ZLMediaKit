@@ -8,7 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
-// Checks for ZLM_API_AUTH_MODE (server/ApiAuth.h). Exits non-zero on the first failure.
+// Checks for ZLM_API_AUTH_MODE (server/ApiAuth.h). Runs every check, prints each failure, exits non-zero if any failed.
 // Standalone: c++ -std=c++11 -I. tests/test_apiAuth.cpp -o test_apiAuth && ./test_apiAuth
 
 #include <cstdio>

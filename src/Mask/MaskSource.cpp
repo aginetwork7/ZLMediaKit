@@ -284,22 +284,23 @@ void MaskSource::findAsync(const MediaInfo &info, const MaskRequest &req, const 
             create();
             return;
         }
-        // 等源流的视频 track 就绪再建打码流：按需拉流（ext 代理等）在 SDP 解析完就注册，此时音频已就绪而视频还要等第一个
-        // 关键帧带上参数集，直接建会报“没有视频”。源流根本没有视频 track 时不等
-        // Wait for the source's video track before creating the masked stream: an on-demand pull (ext proxies etc.)
-        // registers once its SDP is parsed, when audio is ready but video still waits for the parameter sets of the
-        // first key frame, and creating right away fails with "no video". A source with no video track at all is not
-        // waited for
+        // 等源流全部 track 就绪再建打码流：按需拉流（ext 代理等）在 SDP 解析完就注册，此时视频还要等第一个关键帧带上
+        // 参数集，直接建会报“没有视频”；音频时间戳不动的源（部分摄像头 PCMU 时间戳恒为 0）要约 2.5 秒后才把音频丢掉，
+        // 提前建的打码流带着这条音频，却再也收不到它的帧，永远注册不上。源流根本没有视频 track 时不等
+        // Wait for all of the source's tracks before creating the masked stream: an on-demand pull (ext proxies etc.)
+        // registers once its SDP is parsed, while video still waits for the parameter sets of the first key frame, and
+        // creating right away fails with "no video". A source whose audio stamp never advances (some cameras send PCMU
+        // stamped 0) only drops that audio after about 2.5 s; a masked stream created before keeps the audio track,
+        // never gets a frame for it and never registers. A source with no video track at all is not waited for
         GET_CONFIG(int, wait_ms, General::kMaxStreamWaitTimeMS);
         weak_ptr<MediaSource> weak_src = src;
         pollUntil(src_poller, make_shared<Ticker>(), wait_ms, [weak_src]() {
             auto src = weak_src.lock();
-            if (!src) {
+            auto muxer = src ? src->getMuxer() : nullptr;
+            if (!muxer) {
                 return true;
             }
-            const bool video_ready = hasVideo(src, /*ready=*/true);
-            const bool has_video_track = hasVideo(src, /*ready=*/false);
-            return video_ready || !has_video_track;
+            return muxer->isAllTrackReady() || !hasVideo(src, /*ready=*/false);
         }, [create](bool) { create(); });
     });
 }

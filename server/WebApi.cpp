@@ -835,7 +835,7 @@ static string getWebRtcMediaKey(const string &app, const string &stream) {
  * callers must catch it (start_main logs it and exits).
  */
 void installWebApi() {
-    // Throws std::invalid_argument for an invalid ZLM_API_AUTH_MODE; main() logs it and exits.
+    // Throws std::invalid_argument for an invalid ZLM_API_AUTH_MODE; start_main logs it and exits.
     s_api_auth_mode = parseApiAuthMode(std::getenv("ZLM_API_AUTH_MODE"));
     if (s_api_auth_mode == ApiAuthMode::Loopback) {
         InfoL << "ZLM_API_AUTH_MODE=loopback: HTTP API callers on loopback addresses need no secret";

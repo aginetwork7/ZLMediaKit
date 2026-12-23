@@ -29,8 +29,8 @@ namespace mediakit {
 // is the only thing that forwards remote requests to ZLMediaKit over loopback.
 // The gateway must also stop cross-site requests: with the secret skipped, its session alone
 // authorizes every API, and the APIs accept GET. ai-box's gateway uses a SameSite=Strict session
-// cookie and lets only admins reach /index/api/; pages on other ports of the same device are
-// ai-box design item S20.
+// cookie and lets only admins reach /index/api/; requests from pages on other ports of the same
+// device are not covered by this; see ai-box design item S20.
 // ZLM_API_AUTH_MODE（环境变量）决定 HTTP API 何时要求 secret：
 //   on（默认，未设置或为空时也是）：始终要求（cookie 登录或 secret），与上游一致。
 //   loopback：socket 对端是回环地址（127.0.0.0/8、::1）时免 secret，其他来源照旧要求。

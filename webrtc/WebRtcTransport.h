@@ -17,6 +17,7 @@
 #include <vector>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 #include "DtlsTransport.hpp"
 #include "IceTransport.hpp"
 #include "SrtpSession.hpp"
@@ -32,6 +33,7 @@
 #include "SctpAssociation.hpp"
 #include "Rtcp/RtcpContext.h"
 #include "Rtsp/RtspMediaSource.h"
+#include "WebRtcMetering.h"
 
 using namespace RTC;
 namespace mediakit {
@@ -222,6 +224,8 @@ public:
     uint64_t getCreateTime() const { return _create_time_ms; }
     NetworkInfo getNetworkInfo() const;
     std::string getHealth() const;
+    // Traffic metering of this connection, used by WebRtcMetering.
+    WebRtcMeteringState &getMeteringState() { return _metering_state; }
 
     void setOnShutdown(std::function<void(const toolkit::SockException &ex)> cb);
 
@@ -334,6 +338,7 @@ private:
     std::shared_ptr<toolkit::Timer> _check_timer;
     std::function<void()> _on_start;
     std::function<void(const toolkit::SockException &ex)> _on_shutdown;
+    WebRtcMeteringState _metering_state;
 
 #ifdef ENABLE_SCTP
     RTC::SctpAssociationImp::Ptr _sctp;
@@ -532,6 +537,24 @@ void translateIPFromEnv(std::vector<std::string> &v);
 // Counts WebRTC players of the stream, including ones still negotiating; the WHEP viewer limit
 // counts the same way.
 size_t countWebRtcPlayers(const std::string &vhost, const std::string &app, const std::string &stream);
+
+// The WHIP publisher (single-stream or batch) a played stream comes from.
+struct WhipPublisherRef {
+    // Identifier of the publisher connection.
+    std::string transport_id;
+    // Stream of the publisher; for a batch publisher, the nvrId, which is the device id.
+    std::string stream;
+};
+
+// Key of a played app/stream in the map of getWhipPublishersByMedia.
+std::string getWebRtcMediaKey(const std::string &app, const std::string &stream);
+
+// Maps each app/stream fed by a WHIP publisher among transports to that publisher: a batch publisher
+// feeds the sources bound to its session (played as app/<sourceId>), a single-stream publisher its own
+// stream. When two publishers feed the same app/stream, the first in transports wins. Callers drop shut
+// down transports first. A WHEP player of such a stream belongs to the publisher;
+// /index/api/getWebRtcConnectionList and the traffic metering both use this.
+std::unordered_map<std::string, WhipPublisherRef> getWhipPublishersByMedia(const std::vector<WebRtcTransportImp::Ptr> &transports);
 
 }// namespace mediakit
 

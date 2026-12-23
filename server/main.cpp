@@ -40,6 +40,7 @@
 
 #if defined(ENABLE_WEBRTC)
 #include "../webrtc/WebRtcTransport.h"
+#include "../webrtc/WebRtcMetering.h"
 #include "../webrtc/WebRtcSession.h"
 #include "../webrtc/WebRtcSignalingSession.h"
 #include "../webrtc/IceSession.hpp"
@@ -572,6 +573,12 @@ int start_main(int argc,char *argv[]) {
         installWebHook();
         InfoL << "已启动http hook 接口";
         startMallocTrimTimer();
+#if defined(ENABLE_WEBRTC)
+        if (webrtc_enabled) {
+            // WebRTC 流量计量写到日志目录下的 metering 子目录  WebRTC traffic metering goes to <log-dir>/metering/
+            WebRtcMetering::Instance().start(cmd_main["log-dir"]);
+        }
+#endif
 
         try {
             // rtsp服务器，端口默认554  [AUTO-TRANSLATED:07937d81]
@@ -671,6 +678,12 @@ int start_main(int argc,char *argv[]) {
         }
 #endif
         sem.wait();
+#if defined(ENABLE_WEBRTC)
+        // 正常退出：在服务器和连接销毁之前，为还没写最终值的连接补写计量最终值
+        // Normal exit: write the final metering line of every connection that has none yet, before the
+        // servers and connections are destroyed.
+        WebRtcMetering::Instance().stop();
+#endif
     }
     unInstallWebApi();
     unInstallWebHook();

@@ -42,12 +42,13 @@ void HttpSession::onHttpRequest_HEAD() {
 
 void HttpSession::onHttpRequest_OPTIONS() {
     KeyValue header;
-    header.emplace("Allow", "GET, POST, HEAD, OPTIONS");
+    // DELETE ends a WHIP/WHEP session through the Location URL (delete_webrtc).
+    header.emplace("Allow", "GET, POST, HEAD, OPTIONS, DELETE");
     GET_CONFIG(bool, allow_cross_domains, Http::kAllowCrossDomains);
     if (allow_cross_domains) {
         header.emplace("Access-Control-Allow-Origin", "*");
         header.emplace("Access-Control-Allow-Headers", "*");
-        header.emplace("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS");
+        header.emplace("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS, DELETE");
     }
     header.emplace("Access-Control-Allow-Credentials", "true");
     header.emplace("Access-Control-Request-Methods", "GET, POST, OPTIONS");
@@ -72,6 +73,11 @@ ssize_t HttpSession::onRecvHeader(const char *header, size_t len) {
     _parser.parse(header, len);
     CHECK(_parser.url()[0] == '/');
     _origin = _parser["Origin"];
+    {
+        GET_CONFIG(string, forwarded_ip_header, Http::kForwardedIpHeader);
+        std::lock_guard<std::mutex> lck(_forwarded_ip_mtx);
+        _forwarded_ip = forwarded_ip_header.empty() ? "" : _parser[forwarded_ip_header.data()];
+    }
 
     urlDecode(_parser);
     auto &cmd = _parser.method();
@@ -710,6 +716,8 @@ void HttpSession::sendResponse(int code,
     if (allow_cross_domains && !_origin.empty()) {
         headerOut.emplace("Access-Control-Allow-Origin", _origin);
         headerOut.emplace("Access-Control-Allow-Credentials", "true");
+        // Lets a cross-origin WHIP/WHEP client read the session URL it must DELETE.
+        headerOut.emplace("Access-Control-Expose-Headers", "Location");
     }
 
     if (!bClose) {
@@ -832,9 +840,13 @@ bool HttpSession::emitHttpEvent(bool doInvoke) {
 }
 
 std::string HttpSession::get_peer_ip() {
-    GET_CONFIG(string, forwarded_ip_header, Http::kForwardedIpHeader);
-    if (!forwarded_ip_header.empty() && !_parser.getHeader()[forwarded_ip_header].empty()) {
-        return _parser.getHeader()[forwarded_ip_header];
+    // Other threads call this too, so it must not touch _parser: StrCaseMap::operator[] inserts missing keys, which
+    // would race with this session's thread clearing or re-parsing _parser and corrupt the heap.
+    {
+        std::lock_guard<std::mutex> lck(_forwarded_ip_mtx);
+        if (!_forwarded_ip.empty()) {
+            return _forwarded_ip;
+        }
     }
     return Session::get_peer_ip();
 }

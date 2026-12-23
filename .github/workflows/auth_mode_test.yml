@@ -3,7 +3,7 @@ name: Auth mode tests
 # ZLM_API_AUTH_MODE 和 ZLM_RTSP_AUTH_MODE 的回归测试（tests/test_apiAuth.cpp、tests/test_rtspAuthMode.cpp）：
 # 非法取值必须拒绝、IPv4 映射地址只有 127.x 算回环等。两个测试是独立的，不需要子模块。
 # Regression tests for ZLM_API_AUTH_MODE and ZLM_RTSP_AUTH_MODE: invalid values are refused,
-# only ::ffff:127.x counts as loopback, etc. Both are standalone and need no submodules.
+# among IPv4-mapped addresses only ::ffff:127.x counts as loopback, etc. Both are standalone and need no submodules.
 
 on: [push, pull_request]
 

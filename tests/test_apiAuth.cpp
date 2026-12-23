@@ -51,7 +51,8 @@ int main() {
         expect(!isLoopbackPeer(ip), std::string("not loopback ") + ip);
     }
 
-    // The secret is skipped only on the socket's own peer address (check_secret passes socketPeerIp).
+    // Exemption decision for a given address only. That check_secret passes the socket's own peer
+    // address (socketPeerIp), not the forwarded_ip_header value, is NOT covered here (needs a session stub).
     for (const char *ip : {"127.0.0.1", "::1", "192.168.2.50", ""}) {
         expect(!apiSecretExempt(ApiAuthMode::On, ip), std::string("on asks ") + ip);
         expect(apiSecretExempt(ApiAuthMode::Off, ip), std::string("off skips ") + ip);

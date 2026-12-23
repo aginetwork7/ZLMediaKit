@@ -27,12 +27,18 @@ namespace mediakit {
 // (other host-network containers, any same-host reverse proxy, anything that can be made
 // to send a local request). Enable it only where the gateway, which logs its own users in,
 // is the only thing that forwards remote requests to ZLMediaKit over loopback.
+// The gateway must also stop cross-site requests: with the secret skipped, its session alone
+// authorizes every API, and the APIs accept GET. ai-box's gateway uses a SameSite=Strict session
+// cookie and lets only admins reach /index/api/; pages on other ports of the same device are
+// ai-box design item S20.
 // ZLM_API_AUTH_MODE（环境变量）决定 HTTP API 何时要求 secret：
 //   on（默认，未设置或为空时也是）：始终要求（cookie 登录或 secret），与上游一致。
 //   loopback：socket 对端是回环地址（127.0.0.0/8、::1）时免 secret，其他来源照旧要求。
 //   off：所有来源都不要 secret（只用于开发，启动时打警告）。
 // 其他取值启动失败。三种模式下 ip 白名单（http.allow_ip_range）都照常生效。loopback 信任本机所有进程（host 网络的容器、本机的反向代理等），
 // 只在唯一经回环转发远程请求的是自带登录的 ai-box 网关时开启。
+// 网关还必须自己防跨站：免 secret 后只靠网关会话就能调所有接口，而接口接受 GET。ai-box 网关的会话 cookie
+// 是 SameSite=Strict，/index/api/ 只放管理员；同一设备其他端口上的页面见 ai-box 设计文档 S20。
 enum class ApiAuthMode { On, Loopback, Off };
 
 inline ApiAuthMode parseApiAuthMode(const char *value) {

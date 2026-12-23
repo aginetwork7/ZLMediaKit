@@ -747,7 +747,9 @@ static std::string socketPeerIp(toolkit::SockInfo &sender) {
     if (auto session = dynamic_cast<toolkit::Session *>(&sender)) {
         return session->toolkit::Session::get_peer_ip();
     }
-    return sender.get_peer_ip();
+    // Not a Session: the virtual get_peer_ip() may be the forwarded header, so never exempt.
+    // 不是 Session 时拿不到可信的 socket 地址，返回空串，不免 secret。
+    return std::string();
 }
 
 static constexpr char kLoginCookiePath[] = "/";
@@ -825,6 +827,12 @@ static string getWebRtcMediaKey(const string &app, const string &stream) {
  * POST method parameters support application/json and application/x-www-form-urlencoded methods
 
  * [AUTO-TRANSLATED:62e68c43]
+ *
+ * 还会读取环境变量 ZLM_API_AUTH_MODE（见 ApiAuth.h），设定之后每次 check_secret 用的模式；
+ * 取值非法时在注册任何接口之前抛 std::invalid_argument，调用方必须捕获（start_main 打日志后退出）。
+ * Also reads ZLM_API_AUTH_MODE (see ApiAuth.h) and sets the mode every later check_secret call
+ * uses. Throws std::invalid_argument for an invalid value, before any API is registered;
+ * callers must catch it (start_main logs it and exits).
  */
 void installWebApi() {
     // Throws std::invalid_argument for an invalid ZLM_API_AUTH_MODE; main() logs it and exits.

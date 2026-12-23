@@ -759,10 +759,7 @@ void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &he
     if (!HttpFileManager::isIPAllowed(ip)) {
         throw AuthException("Your ip is not allowed to access the service.");
     }
-    if (s_api_auth_mode == ApiAuthMode::Off) {
-        return;
-    }
-    if (s_api_auth_mode == ApiAuthMode::Loopback && isLoopbackPeer(socketPeerIp(sender))) {
+    if (apiSecretExempt(s_api_auth_mode, socketPeerIp(sender))) {
         return;
     }
 

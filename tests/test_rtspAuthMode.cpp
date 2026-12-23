@@ -29,7 +29,12 @@ static void expect(bool ok, const std::string &what) {
 }
 
 int main() {
+    // RtspSession starts from kDefaultRtspAuthMode until loadRtspAuthMode() runs.
+    expect(kDefaultRtspAuthMode == RtspAuthMode::On, "default is on");
+    expect(parseRtspAuthMode(nullptr) == kDefaultRtspAuthMode, "unset means the default");
     expect(parseRtspAuthMode(nullptr) == RtspAuthMode::On, "unset means on");
+    expect(rtspDescribeAsksAccount(RtspAuthMode::On), "on asks DESCRIBE for the account");
+    expect(!rtspDescribeAsksAccount(RtspAuthMode::Off), "off skips the account");
     expect(parseRtspAuthMode("") == RtspAuthMode::On, "empty means on");
     expect(parseRtspAuthMode("on") == RtspAuthMode::On, "on");
     expect(parseRtspAuthMode("off") == RtspAuthMode::Off, "off");

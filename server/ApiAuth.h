@@ -54,6 +54,19 @@ inline bool isLoopbackPeer(const std::string &ip) {
     return ip.rfind("127.", 0) == 0 || ip == "::1" || ip.rfind("::ffff:127.", 0) == 0;
 }
 
+// Whether check_secret lets the caller through without the secret (after the ip whitelist).
+// socket_peer_ip must be the socket's own peer address, never the http.forwarded_ip_header
+// value, which any client can send.
+// check_secret 是否对该请求免 secret（ip 白名单之后）。socket_peer_ip 必须是 socket 的原始对端地址，
+// 不能是 http.forwarded_ip_header 的值（客户端可以伪造）。
+inline bool apiSecretExempt(ApiAuthMode mode, const std::string &socket_peer_ip) {
+    switch (mode) {
+    case ApiAuthMode::Off: return true;
+    case ApiAuthMode::Loopback: return isLoopbackPeer(socket_peer_ip);
+    default: return false;
+    }
+}
+
 } // namespace mediakit
 
 #endif // ZLMEDIAKIT_API_AUTH_H

@@ -526,7 +526,7 @@ void RtspSession::emitOnPlay(){
 }
 
 // ZLM_RTSP_AUTH_MODE, see RtspAuthMode.h. Set once by loadRtspAuthMode() before the RTSP servers start.
-static RtspAuthMode s_rtsp_auth_mode = RtspAuthMode::On;
+static RtspAuthMode s_rtsp_auth_mode = kDefaultRtspAuthMode;
 
 void loadRtspAuthMode() {
     s_rtsp_auth_mode = parseRtspAuthMode(std::getenv("ZLM_RTSP_AUTH_MODE"));
@@ -538,7 +538,7 @@ void loadRtspAuthMode() {
 }
 
 void RtspSession::handleReq_Describe(const Parser &parser) {
-    if (s_rtsp_auth_mode == RtspAuthMode::Off) {
+    if (!rtspDescribeAsksAccount(s_rtsp_auth_mode)) {
         // No RTSP account asked: go on to the generic play check (on_play), as upstream does without RTSP auth.
         // 不要 RTSP 账号：直接走通用播放鉴权（on_play），与上游未开 RTSP 鉴权时一致。
         emitOnPlay();

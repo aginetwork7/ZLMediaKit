@@ -51,6 +51,18 @@ int main() {
         expect(!isLoopbackPeer(ip), std::string("not loopback ") + ip);
     }
 
+    // The secret is skipped only on the socket's own peer address (check_secret passes socketPeerIp).
+    for (const char *ip : {"127.0.0.1", "::1", "192.168.2.50", ""}) {
+        expect(!apiSecretExempt(ApiAuthMode::On, ip), std::string("on asks ") + ip);
+        expect(apiSecretExempt(ApiAuthMode::Off, ip), std::string("off skips ") + ip);
+    }
+    for (const char *ip : {"127.0.0.1", "::1", "::ffff:127.0.0.1"}) {
+        expect(apiSecretExempt(ApiAuthMode::Loopback, ip), std::string("loopback skips ") + ip);
+    }
+    for (const char *ip : {"192.168.2.50", "10.0.0.1", "::ffff:10.0.0.1", ""}) {
+        expect(!apiSecretExempt(ApiAuthMode::Loopback, ip), std::string("loopback asks ") + ip);
+    }
+
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return EXIT_FAILURE;

@@ -43,6 +43,17 @@ inline RtspAuthMode parseRtspAuthMode(const char *value) {
     throw std::invalid_argument("ZLM_RTSP_AUTH_MODE must be on or off, got '" + mode + "'");
 }
 
+// The mode before loadRtspAuthMode() runs, and when the variable is unset: the upstream behavior.
+// loadRtspAuthMode() 之前、以及未设置变量时的模式：与上游一致。
+constexpr RtspAuthMode kDefaultRtspAuthMode = RtspAuthMode::On;
+
+// Whether DESCRIBE asks the player for the RTSP account (rtsp.authFile or on_rtsp_realm).
+// Off goes straight to on_play.
+// DESCRIBE 是否要求 RTSP 账号（rtsp.authFile 或 on_rtsp_realm）；off 时直接走 on_play。
+inline bool rtspDescribeAsksAccount(RtspAuthMode mode) {
+    return mode != RtspAuthMode::Off;
+}
+
 // Reads ZLM_RTSP_AUTH_MODE for every later RTSP session; call once at startup,
 // before the RTSP servers start. Throws std::invalid_argument for an invalid value.
 // Only the MediaServer binary calls it (server/main.cpp). Other hosts, such as

@@ -100,8 +100,10 @@ jobs:
   # 为什么要有这个 job：上面那个 build 只在打 tag 时跑，而且直接推生产 registry，
   # 所以在这之前没有任何地方能证明 dockerfile 改完还编得过。
   build-pr:
+    # 矩阵字段都会进自动生成的 job 名（含 64 位校验和），显式命名，check 名字短且稳定
+    name: build-pr (${{ matrix.name }})
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
@@ -110,10 +112,23 @@ jobs:
         include:
           # 设备镜像（MEDIA_CONFIG_TYPE=media）：OpenSSL 3.5 LTS，官方支持到 2030-04-08
           - name: openssl-3.5-lts
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
             openssl_version: "3.5.10"
             openssl_sha256: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
           # 云端 SFU 镜像：OpenSSL 4.1，DTLS 1.3 只有 4.1.0+ 才有。4.1 不是 LTS，支持到 2027-11-23
           - name: openssl-4.1
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            openssl_version: "4.1.1"
+            openssl_sha256: "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
+          # 发版 manifest 现在同时出 arm64 和 amd64（云端 SFU 跑在 x86 上），所以 amd64 这一档也要
+          # 在 PR 上编一遍，证明自编 OpenSSL 的静态链接在 amd64 上同样成立。
+          # 用原生 x64 runner 而不是 arm runner 上的 QEMU：QEMU 下编 OpenSSL + ZLM 慢得多，
+          # 而且 docker run 也要靠模拟，下面那两步运行时验证就不是真机结果了。
+          - name: openssl-4.1-amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
             openssl_version: "4.1.1"
             openssl_sha256: "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 
@@ -143,9 +158,11 @@ jobs:
             MODEL=Release
             OPENSSL_VERSION=${{ matrix.openssl_version }}
             OPENSSL_SHA256=${{ matrix.openssl_sha256 }}
-          # 只读发布构建的缓存，不回写：PR 不该污染发布用的 buildcache
+          # 只读发布构建的缓存，不回写：PR 不该污染发布用的 buildcache。
+          # scope 名字里的 arm64 是历史遗留，发版 job 现在往同一个 scope 里写两个架构的层；
+          # 在带 amd64 的发版跑过一次之前，amd64 这一档拿不到缓存，会整个重编。
           cache-from: type=gha,scope=zlm-linux-arm64-release
-          platforms: linux/arm64
+          platforms: ${{ matrix.platform }}
 
       # --entrypoint 不能省：镜像的 ENTRYPOINT 是 docker-entrypoint.sh，不加的话
       # "openssl version" 会被当成 MediaServer 的参数传进去，脚本先因为缺环境变量退出

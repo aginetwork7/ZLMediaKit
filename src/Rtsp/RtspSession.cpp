@@ -1242,11 +1242,13 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         return;
     }
 
-    // 打码流：PLAY 时才建立 edge-mask 会话（DESCRIBE 探测不占引擎资源）。引擎资源占满（busy，如 K 路实时池用完）回
-    // 453 Not Enough Bandwidth，让上游区分“暂时没名额”和“没有打码版本”；其他拒绝、引擎不可用、打码流已关闭回 503
+    // 打码流：PLAY 时才建立 edge-mask 会话（DESCRIBE 探测不占引擎资源）。名额占满（busy，如 K 路实时池用完）回
+    // 453 Not Enough Bandwidth，设备资源不够（overloaded，如可用内存低于下限）回 507，让上游区分“暂时没名额”、
+    // “设备资源不足”和“没有打码版本”；其他拒绝、引擎不可用、打码流已关闭回 503（见 MaskProto::refusalStatus）
     // Masked stream: the edge-mask session starts at PLAY (a DESCRIBE probe costs nothing). 453 Not Enough
-    // Bandwidth when the engine is busy (e.g. the live reserve's K streams are taken), so the puller can tell
-    // "no room now" from "no masked version"; 503 for any other refusal, an unavailable engine or a closed masked stream
+    // Bandwidth when the engine has no room (e.g. the live reserve's K streams are taken), 507 when the device is short
+    // of resources (e.g. memory below the floor), so the puller can tell "no room now", "device short of resources" and
+    // "no masked version" apart; 503 for any other refusal, an unavailable engine or a closed masked stream
     if (!_mask_checked) {
         weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
         Parser parser_copy = parser;
@@ -1260,7 +1262,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             if (!ok) {
                 strong_self->_cseq = cseq;
                 WarnP(strong_self.get()) << "mask: play refused, edge-mask " << code;
-                strong_self->sendRtspResponse(code == MaskProto::kReasonBusy ? "453 Not Enough Bandwidth" : "503 Service Unavailable", {"Connection", "Close"});
+                strong_self->sendRtspResponse(MaskProto::refusalStatus(code), {"Connection", "Close"});
                 strong_self->shutdown(SockException(Err_shutdown, "mask session unavailable: " + code));
                 return;
             }
@@ -1305,7 +1307,8 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             sendRtspResponse("400 Bad Request");
             return;
         }
-        // 打码回放：改倍速前先问 edge-mask（按新倍速重新准入）。资源不够回 453、其他原因回 503，都保持原倍速，不断开会话；
+        // 打码回放：改倍速前先问 edge-mask（按新倍速重新准入）。名额不够回 453、设备资源不够 507、其他原因 503，
+        // 都保持原倍速，不断开会话；
         // edge-mask 接受后重入本函数，用掉这次接受的倍速（_mask_granted_speed）再真正改倍速
         // Masked replay: ask edge-mask before changing speed (re-admission at the new speed). 453 when there is no room,
         // 503 for other reasons, both keeping the old speed and the session; once accepted this function is re-entered
@@ -1325,8 +1328,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
                 if (!ok) {
                     strong_self->_cseq = cseq;
                     WarnP(strong_self.get()) << "mask: speed " << speed << " refused, edge-mask " << reason;
-                    auto busy = reason.compare(0, strlen(MaskProto::kReasonBusy), MaskProto::kReasonBusy) == 0;
-                    strong_self->sendRtspResponse(busy ? "453 Not Enough Bandwidth" : "503 Service Unavailable");
+                    strong_self->sendRtspResponse(MaskProto::refusalStatus(reason));
                     return;
                 }
                 strong_self->_mask_granted_speed = (float)speed;

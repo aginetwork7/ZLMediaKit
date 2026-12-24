@@ -12,6 +12,7 @@
 #define ZLMEDIAKIT_MASKPROTOCOL_H
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
 
@@ -50,9 +51,29 @@ enum Type : uint8_t {
     kClose = 0x30,     // -> 引擎：结束会话 / -> engine: end of session
 };
 
-// 引擎拒绝原因里表示“资源暂时不够、可重试”的那个（BUSY、SPEED_ACK 的 reason），RTSP 据此回 453
+// 引擎拒绝原因里表示“名额暂时不够、可重试”的那个（BUSY、SPEED_ACK 的 reason），RTSP 据此回 453（设备转 1077）
 // The refusal reason meaning "no room now, retry later" (BUSY and SPEED_ACK reason); RTSP answers it with 453
 constexpr const char kReasonBusy[] = "busy";
+// 设备资源不够、一时恢复不了（可用内存低于下限、主循环接不进会话、硬件编解码器分配失败），RTSP 回 507（设备转 1078）。
+// 引擎在限定时间内没回 OPEN_ACK / SPEED_ACK（reason timeout）也按这个处理：引擎卡住多半是设备资源耗尽
+// The device is short of resources and will not recover soon (memory below the floor, a stuck main loop, hardware
+// codecs that cannot be allocated): RTSP answers 507. No OPEN_ACK / SPEED_ACK in time (reason timeout) counts as
+// well: a stuck engine is most likely an exhausted device
+constexpr const char kReasonOverloaded[] = "overloaded";
+constexpr const char kReasonTimeout[] = "timeout";
+
+// 引擎拒绝原因对应的 RTSP 状态行：名额不够 453，设备资源不够 507，其他（引擎不可用、会话出错、打码流已关闭）503
+// The RTSP status line for an engine refusal reason: 453 no room, 507 short of resources, 503 anything else
+inline const char *refusalStatus(const std::string &reason) {
+    auto starts = [&reason](const char *prefix) { return reason.compare(0, strlen(prefix), prefix) == 0; };
+    if (starts(kReasonBusy)) {
+        return "453 Not Enough Bandwidth";
+    }
+    if (starts(kReasonOverloaded) || starts(kReasonTimeout)) {
+        return "507 Insufficient Resources";
+    }
+    return "503 Service Unavailable";
+}
 
 struct Message {
     uint8_t type = 0;

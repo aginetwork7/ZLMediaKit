@@ -34,6 +34,7 @@ int main() {
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -55,8 +56,10 @@ int main() {
 #include "Rtsp/RtspMediaSource.h"
 #include "Rtsp/RtspMuxer.h"
 #include "Rtsp/RtspPlayer.h"
+#include "Rtsp/RtspPlayerImp.h"
 #include "Rtsp/RtspSession.h"
 #include "RtspReplay/RtspReplayReader.h"
+#include "RtspReplay/RtspReplaySourceFactory.h"
 #include "Util/MD5.h"
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
@@ -587,6 +590,17 @@ void testParse() {
 }
 
 // 线上格式：按 edge-mask 的 src/ipc/protocol.h 写出的固定字节 / Wire format: fixed bytes written from edge-mask's src/ipc/protocol.h
+// Engine refusal reason -> RTSP status: busy 453 (1077), overloaded 507 (1078), and no answer in time is 503 (23003),
+// not 507: edge-mask still starting or warming up is not a device short of resources (ZLMediaKit#12 review)
+void testRefusalStatus() {
+    CHECK_TRUE(string(MaskProto::refusalStatus("busy")) == "453 Not Enough Bandwidth");
+    CHECK_TRUE(string(MaskProto::refusalStatus("busy no room")) == "453 Not Enough Bandwidth");
+    CHECK_TRUE(string(MaskProto::refusalStatus("overloaded")) == "507 Insufficient Resources");
+    CHECK_TRUE(string(MaskProto::refusalStatus("timeout")) == "503 Service Unavailable");
+    CHECK_TRUE(string(MaskProto::refusalStatus("engine-unavailable")) == "503 Service Unavailable");
+    CHECK_TRUE(string(MaskProto::refusalStatus("internal")) == "503 Service Unavailable");
+}
+
 void testProtocol() {
     auto open = MaskProto::encode(MaskProto::kOpen, "{}");
     const string golden_open = string("\x45\x4d\x01\x01\x02\x00\x00\x00{}", 10);
@@ -723,6 +737,75 @@ void testExtPlaybackControl() {
     CHECK_TRUE(!ctl.seek(2000, 0, req));
     ctl.abort();
     CHECK_TRUE(!ctl.takeNext(0, req));
+
+    // 倍速没变不发控制（拉流端每次 PLAY 常带 Scale: 1.0，摄像头不支持 Scale 时会结束拉流）
+    // An unchanged speed sends no control (pullers often send Scale: 1.0 with every PLAY; a camera rejecting Scale
+    // would end the pull)
+    ctl.reset(ExtPlaybackWindow::parse(opts));
+    ctl.start();
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(!ctl.speed(1.0f, 0, req) && !ctl.inflight());
+    CHECK_TRUE(ctl.speed(2.0f, 0, req) && req.speed == 2.0f);
+    // 和在途的一样：不排队 / Same as the one in flight: nothing queued
+    CHECK_TRUE(!ctl.speed(2.0f, 0, req));
+    // 排队一个新倍速，再改回在途的：排队的撤掉 / Queue a new speed, then go back to the one in flight: the queued one goes
+    CHECK_TRUE(!ctl.speed(4.0f, 0, req));
+    CHECK_TRUE(ctl.effectiveSpeed() == 4.0f);
+    CHECK_TRUE(!ctl.speed(2.0f, 0, req));
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(0, req) && ctl.effectiveSpeed() == 2.0f);
+    CHECK_TRUE(!ctl.speed(2.0f, 0, req) && !ctl.inflight());
+
+    // 排队的 seek 不被暂停顶掉：seek 先发，回复后再发暂停 / A queued seek is not replaced by a pause: the seek goes
+    // first, the pause after its answer
+    ctl.reset(ExtPlaybackWindow::parse(opts));
+    ctl.start();
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(ctl.pause(0, req) && req.op == Op::kPause);
+    CHECK_TRUE(!ctl.seek(50000, 0, req) && ctl.hasQueuedSeek());
+    CHECK_TRUE(!ctl.pause(0, req) && ctl.hasQueuedSeek() && ctl.paused());
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(0, req) && req.op == Op::kSeek && req.pos_ms == 50000);
+    CHECK_TRUE(ctl.onReply(true, 1000) == Reply::kDone);
+    CHECK_TRUE(ctl.position(1000) == 50000);
+    CHECK_TRUE(ctl.takeNext(1000, req) && req.op == Op::kPause);
+    CHECK_TRUE(ctl.onReply(true, 2000) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(2000, req) && ctl.position(9000) == 51000);
+
+    // 排队的 seek 不被恢复顶掉（恢复由 seek 的 PLAY 完成），也撤掉补发的暂停
+    // A queued seek is not replaced by a resume (the seek's PLAY resumes) and the pause queued after it is dropped
+    CHECK_TRUE(ctl.resume(9000, req) && req.op == Op::kSeek && req.pos_ms == 51000);
+    CHECK_TRUE(!ctl.seek(60000, 9000, req));
+    CHECK_TRUE(!ctl.pause(9000, req));
+    CHECK_TRUE(!ctl.resume(9000, req) && ctl.hasQueuedSeek() && !ctl.paused());
+    CHECK_TRUE(ctl.onReply(true, 9000) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(9000, req) && req.op == Op::kSeek && req.pos_ms == 60000);
+    CHECK_TRUE(!ctl.hasQueuedSeek());
+    CHECK_TRUE(ctl.onReply(true, 9000) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(9000, req) && !ctl.inflight());
+
+    // 多次 seek 只留最后一个，补发的暂停跟着最后一个 / Several seeks keep the last; a pause after them follows the last
+    CHECK_TRUE(ctl.pause(10000, req));
+    CHECK_TRUE(!ctl.seek(70000, 10000, req));
+    CHECK_TRUE(!ctl.pause(10000, req));
+    CHECK_TRUE(!ctl.seek(80000, 10000, req) && ctl.hasQueuedSeek());
+    CHECK_TRUE(ctl.onReply(true, 10000) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(10000, req) && req.op == Op::kSeek && req.pos_ms == 80000);
+    CHECK_TRUE(ctl.onReply(true, 10000) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(10000, req) && !ctl.paused());
+    // 暂停后的恢复照旧可以替换排队的暂停 / A resume still replaces a queued pause (no seek queued)
+    CHECK_TRUE(ctl.seek(90000, 11000, req));
+    CHECK_TRUE(!ctl.pause(11000, req) && !ctl.hasQueuedSeek());
+    CHECK_TRUE(!ctl.resume(11000, req));
+    CHECK_TRUE(ctl.onReply(true, 11000) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(12000, req) && req.op == Op::kSeek && req.pos_ms == 91000);
+    // 被替换的 seek 失败：控制失败，补发的暂停也清掉 / A seek failing clears the pause queued after it as well
+    CHECK_TRUE(!ctl.seek(95000, 12000, req));
+    CHECK_TRUE(!ctl.pause(12000, req));
+    CHECK_TRUE(ctl.onReply(true, 12000) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(12000, req) && req.pos_ms == 95000);
+    CHECK_TRUE(ctl.onReply(false, 12000) == Reply::kFailed);
+    CHECK_TRUE(!ctl.takeNext(12000, req) && !ctl.inflight());
 }
 
 // 回放的会话 NPT：以窗口起点为原点，窗口起点早于第一个分片也对；早于窗口起点为 0；偏移超过 uint32 按上限
@@ -1364,7 +1447,8 @@ void testMaskedPlayback(const EventPoller::Ptr &poller, const string &path) {
 // 一个最简单的 RTSP 客户端：每次发一个请求、读一个回复 / A minimal RTSP client: one request, one reply at a time
 class RtspTestClient {
 public:
-    explicit RtspTestClient(uint16_t port) {
+    explicit RtspTestClient(uint16_t port, string user = "u", string password = "pw")
+        : _user(std::move(user)), _password(std::move(password)) {
         _fd = ::socket(AF_INET, SOCK_STREAM, 0);
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
@@ -1377,17 +1461,18 @@ public:
     ~RtspTestClient() { ::close(_fd); }
 
     // 返回回复（含头和正文），连接关闭或超时时为空 / The reply (headers and body), empty on close or timeout
-    // DESCRIBE 回 401 时按 Digest（用户 u、密码 pw，测试里的鉴权监听接受它）再发一次
-    // A DESCRIBE answered 401 is sent again with Digest auth (user u, password pw, accepted by the test's auth listeners)
+    // DESCRIBE 回 401 时按 Digest（默认用户 u、密码 pw，测试里的鉴权监听接受它；realm 固定为 test）再发一次
+    // A DESCRIBE answered 401 is sent again with Digest auth (by default user u, password pw, accepted by the test's
+    // auth listeners; realm test)
     string request(const string &method, const string &url, const string &headers = "") {
         auto reply = send(method, url, headers);
         if (method == "DESCRIBE" && status(reply) == 401) {
             auto pos = reply.find("nonce=\"");
             auto nonce = pos == string::npos ? string() : reply.substr(pos + 7, reply.find('"', pos + 7) - pos - 7);
-            auto ha1 = MD5("u:test:pw").hexdigest();
+            auto ha1 = MD5(_user + ":test:" + _password).hexdigest();
             auto ha2 = MD5("DESCRIBE:" + url).hexdigest();
             auto response = MD5(ha1 + ":" + nonce + ":" + ha2).hexdigest();
-            reply = send(method, url, headers + "Authorization: Digest username=\"u\", realm=\"test\", nonce=\"" + nonce
+            reply = send(method, url, headers + "Authorization: Digest username=\"" + _user + "\", realm=\"test\", nonce=\"" + nonce
                          + "\", uri=\"" + url + "\", response=\"" + response + "\"\r\n");
         }
         return reply;
@@ -1438,6 +1523,8 @@ public:
     bool lastCSeqOk = false;
 
 private:
+    string _user;
+    string _password;
     int _fd = -1;
     int _cseq = 0;
 };
@@ -1676,6 +1763,174 @@ void testReplayGap(const EventPoller::Ptr &poller, const string &path) {
     setConfig(Mask::kStallTimeoutMS, "10000");
 }
 
+// 鉴权文件的附加账号（app_users）：只能播自己的 app，mask_only 时只能播打码流；类型不对或与主账号同名的条目只忽略它自己，
+// 主账号照常；文件改了重新读取
+// Extra accounts of the auth file (app_users): an account plays only its app, with mask_only only masked streams; a
+// badly typed entry, or one named like the main account, is ignored on its own and the main account keeps working;
+// a changed file is read again
+void testRtspAppUsers(const string &path) {
+    auto file = "/tmp/zlm_mask_auth_" + to_string(getpid()) + ".json";
+    auto writeFile = [&](const string &json) {
+        ofstream ofs(file, ios::trunc);
+        ofs << json;
+    };
+    writeFile(R"({"username":"u","password":"pw","app_users":[)"
+              R"({"app":"ext","username":"x","password":"xpw","mask_only":true},)"
+              R"({"app":"ext","username":"y","password":5},)"
+              R"({"app":"ext","username":"z","password":"zpw","mask_only":"true"},)"
+              R"("not an object",)"
+              R"({"app":"ext","username":"u","password":"other"}]})");
+    setConfig(Rtsp::kAuthFile, file);
+    setConfig(Rtsp::kAuthRealm, "test");
+    auto server = make_shared<TcpServer>();
+    server->start<RtspSession>(0, "127.0.0.1");
+    auto base = "rtsp://127.0.0.1:" + to_string(server->getPort()) + "/";
+    FakeEngine engine(path, echoMasked);
+    TestSource live("live", "app_users");
+    TestSource ext("ext", "app_users");
+    CHECK_TRUE(waitUntil([&]() { return live.find() && ext.find(); }, 5000));
+    auto describe = [&](const string &user, const string &password, const string &stream) {
+        RtspTestClient client(server->getPort(), user, password);
+        return RtspTestClient::status(client.request("DESCRIBE", base + stream, "Accept: application/sdp\r\n"));
+    };
+    // 主账号能播一切 / The main account plays anything
+    CHECK_TRUE(describe("u", "pw", "live/app_users") == 200);
+    CHECK_TRUE(describe("u", "pw", "ext/app_users?mask=true") == 200);
+    CHECK_TRUE(describe("u", "bad", "live/app_users") == 401);
+    // ext 账号只能播 ext 的打码流 / The ext account plays masked ext streams only
+    CHECK_TRUE(describe("x", "xpw", "ext/app_users?mask=true") == 200);
+    CHECK_TRUE(describe("x", "xpw", "live/app_users?mask=true") == 401);
+    CHECK_TRUE(describe("x", "xpw", "live/app_users") == 401);
+    CHECK_TRUE(describe("x", "xpw", "ext/app_users") == 401);
+    CHECK_TRUE(describe("x", "bad", "ext/app_users?mask=true") == 401);
+    // 类型不对的条目、与主账号同名的条目都被忽略 / Badly typed entries and one named like the main account are ignored
+    CHECK_TRUE(describe("y", "5", "ext/app_users?mask=true") == 401);
+    CHECK_TRUE(describe("z", "zpw", "ext/app_users?mask=true") == 401);
+    CHECK_TRUE(describe("u", "other", "ext/app_users?mask=true") == 401);
+    // 文件改了重新读取：去掉 x 后它被拒 / A changed file is read again: x is refused once removed
+    writeFile(R"({"username":"u","password":"pw","app_users":[]})");
+    CHECK_TRUE(describe("x", "xpw", "ext/app_users?mask=true") == 401);
+    CHECK_TRUE(describe("u", "pw", "live/app_users") == 200);
+    setConfig(Rtsp::kAuthFile, "");
+    ::unlink(file.data());
+}
+
+
+// 拉流代理的 no_redirect（Client::kNoRedirect）：源回 302 时按失败处理，不去连 Location；不带这个选项照常跟随跳转
+// A pull with no_redirect (Client::kNoRedirect) fails on a 302 from the source and never connects to its Location;
+// without the option the redirect is followed as before
+static atomic<int> g_redirect_target_hits {0};
+static atomic<uint16_t> g_redirect_target_port {0};
+
+class RedirectSession : public Session {
+public:
+    using Session::Session;
+    void onRecv(const Buffer::Ptr &buf) override {
+        _buf.append(buf->data(), buf->size());
+        auto end = _buf.find("\r\n\r\n");
+        if (end == string::npos) {
+            return;
+        }
+        string cseq;
+        auto pos = _buf.find("CSeq:");
+        if (pos != string::npos) {
+            auto eol = _buf.find("\r\n", pos);
+            cseq = _buf.substr(pos + 5, eol - pos - 5);
+        }
+        _buf.clear();
+        SockSender::send("RTSP/1.0 302 Moved Temporarily\r\nCSeq:" + cseq + "\r\nLocation: rtsp://127.0.0.1:" +
+                         to_string(g_redirect_target_port.load()) + "/target/s\r\nContent-Length: 0\r\n\r\n");
+    }
+    void onError(const SockException &) override {}
+    void onManager() override {}
+
+private:
+    string _buf;
+};
+
+class CountSession : public Session {
+public:
+    CountSession(const Socket::Ptr &sock) : Session(sock) { ++g_redirect_target_hits; }
+    void onRecv(const Buffer::Ptr &) override {}
+    void onError(const SockException &) override {}
+    void onManager() override {}
+};
+
+void testNoRedirect(const EventPoller::Ptr &poller) {
+    auto target = make_shared<TcpServer>();
+    target->start<CountSession>(0, "127.0.0.1");
+    g_redirect_target_port = target->getPort();
+    auto source = make_shared<TcpServer>();
+    source->start<RedirectSession>(0, "127.0.0.1");
+    auto url = "rtsp://127.0.0.1:" + to_string(source->getPort()) + "/ext/s";
+    auto play = [&](bool no_redirect) {
+        g_redirect_target_hits = 0;
+        auto done = make_shared<atomic<bool>>(false);
+        auto failed = make_shared<atomic<bool>>(false);
+        RtspPlayerImp::Ptr player;
+        poller->sync([&]() {
+            player = make_shared<RtspPlayerImp>(poller);
+            (*player)[Client::kRtpType] = Rtsp::RTP_TCP;
+            (*player)[Client::kTimeoutMS] = 1500;
+            if (no_redirect) {
+                (*player)[Client::kNoRedirect] = 1;
+            }
+            player->setOnPlayResult([done, failed](const SockException &ex) {
+                *failed = (bool)ex;
+                *done = true;
+            });
+            player->play(url);
+        });
+        auto finished = waitUntil([&]() { return done->load() || g_redirect_target_hits > 0; }, 5000);
+        poller->sync([&]() { player = nullptr; });
+        return make_pair(finished && failed->load(), g_redirect_target_hits.load());
+    };
+    auto refused = play(true);
+    CHECK_TRUE(refused.first);
+    CHECK_TRUE(refused.second == 0);
+    // 对照：不带选项时去连了跳转目标 / Control: without the option the redirect target is connected to
+    auto followed = play(false);
+    CHECK_TRUE(followed.second > 0);
+}
+
+#ifdef ENABLE_MP4
+// 只有回放 app 下的回放地址才打开本机录像：其他 app（如 ext）下同样形状的 stream id 按普通流查找，不进回放工厂
+// Only replay urls under the replay app open local recordings: a stream id of the same shape under another app (e.g.
+// ext) is looked up as an ordinary stream and never reaches the replay factory
+void testReplayAppGuard(const EventPoller::Ptr &poller) {
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+    GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+    const string id = "dev1/ch1/s0/b1700000000/e1700000060";
+    CHECK_TRUE(RtspReplaySourceFactory::validateStreamKey(id));
+    static int tag;
+    auto not_found = make_shared<atomic<int>>(0);
+    // 普通流查找找不到时广播 not found，这里立即结束等待 / The ordinary lookup broadcasts not found; end the wait at once
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastNotFoundStream, [not_found](BroadcastNotFoundStreamArgs) {
+        ++*not_found;
+        closePlayer();
+    });
+    auto find = [&](const string &app) {
+        auto st = make_shared<FindState>();
+        MediaInfo info("rtsp://127.0.0.1/" + app + "/" + id);
+        poller->async([info, session, st]() {
+            MediaSource::findAsync(info, session, [st](const MediaSource::Ptr &src) {
+                st->result = src;
+                st->done = true;
+            });
+        });
+        return waitFound(st);
+    };
+    CHECK_TRUE(find("ext") == nullptr);
+    CHECK_TRUE(*not_found == 1);
+    // 对照：回放 app 下走回放工厂（没有录像时直接返回空），不走普通流查找 / Control: under the replay app the replay
+    // factory answers (nothing without recordings) and the ordinary lookup is never used
+    *not_found = 0;
+    CHECK_TRUE(find(replay_app) == nullptr);
+    CHECK_TRUE(*not_found == 0);
+    NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastNotFoundStream);
+}
+#endif
+
 int main() {
     // 对端断开后再写不能让进程退出 / Writing after the peer closed must not kill the process
     signal(SIGPIPE, SIG_IGN);
@@ -1689,6 +1944,7 @@ int main() {
 
     testParse();
     testProtocol();
+    testRefusalStatus();
     testExtPlaybackWindow();
     testExtPlaybackControl();
     testReplaySessionNpt();
@@ -1700,6 +1956,11 @@ int main() {
     testMaskedPlayback(poller, path);
     testReplayGap(poller, path);
     testRtspSession(path);
+    testRtspAppUsers(path);
+    testNoRedirect(poller);
+#ifdef ENABLE_MP4
+    testReplayAppGuard(poller);
+#endif
 
     if (g_failed) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failed);

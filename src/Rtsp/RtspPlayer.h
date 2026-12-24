@@ -44,12 +44,15 @@ struct ExtPlaybackWindow {
 // 外接回放的控制状态（不涉及网络，RtspPlayer 负责发请求和计时）：
 // - PAUSE / PLAY 一次只发一个：上一个没回复时，后来的排队（只留最新的一个控制和最新的倍速），回复后先发控制再发倍速。
 //   ZLM 的 RTSP 客户端只认最后一个请求的回复，摄像机也可能乱序处理连发的 PAUSE 和 PLAY；
+//   排队的 seek 不会被后来的暂停或恢复顶掉：暂停记在 seek 后面补发，恢复由 seek 自己的 PLAY 完成，只有新的 seek 才替换它；
 // - 位置 = 最近一次 PLAY 成功时的位置 + 之后经过的时间 × 倍速，暂停时不走。
 // 时间都由调用方传入（毫秒），便于测试
 // Control state of an external playback (no networking; RtspPlayer sends the requests and runs the timers):
 // - One PAUSE / PLAY at a time: while one is unanswered the next waits (only the latest control and the latest speed
 //   are kept), and once answered the control goes first, then the speed. This client only matches the last
 //   request's answer, and a camera may process a PAUSE and PLAY sent back to back out of order;
+//   a queued seek is never replaced by a later pause or resume: a pause is sent after it, a resume is done by the
+//   seek's own PLAY; only a newer seek replaces it;
 // - The position is where the last successful PLAY started plus the time since then times the speed; it stands still
 //   while paused.
 // Times are passed in by the caller (ms) so it can be tested
@@ -78,13 +81,24 @@ public:
     // own PLAY already plays)
     bool resume(uint64_t now_ms, Request &out);
     bool seek(uint32_t pos_ms, uint64_t now_ms, Request &out);
+    // 倍速和当前（含在途、排队）的一样时什么也不发：拉流端每次 PLAY 常带 Scale: 1.0，摄像头不支持 Scale 时会白白结束拉流
+    // Nothing is sent when the speed equals the current one (in flight and queued included): pullers often send
+    // Scale: 1.0 with every PLAY, and a camera that rejects Scale would end the pull for nothing
     bool speed(float speed, uint64_t now_ms, Request &out);
+    // 发出去的倍速生效后的值（排队的优先，其次在途的，再次当前的）/ The speed once what was sent takes effect (queued,
+    // then in flight, then current)
+    float effectiveSpeed() const;
+    // 改成这个倍速是否要发控制（否则 speed() 什么也不发）/ Whether this speed sends a control (else speed() sends nothing)
+    bool changesSpeed(float speed) const;
     // 当前请求的回复 / The answer to the request in flight
     Reply onReply(bool ok, uint64_t now_ms);
     // 回复处理完后取排队的下一个（控制优先，倍速其次）/ After an answer, the queued next one (control first, then speed)
     bool takeNext(uint64_t now_ms, Request &out);
     // 请求没有回复等原因结束拉流：清空队列 / The pull ends (an unanswered request etc.): clear the queue
     void abort();
+    // 排着一个定位到指定位置的 seek：在途 seek 的确认不是最终位置 / A seek to a given position is queued: the confirmation
+    // of the seek in flight is not the final position
+    bool hasQueuedSeek() const;
 
     uint32_t position(uint64_t now_ms) const;
     bool paused() const { return _paused; }
@@ -102,6 +116,7 @@ private:
     Request _current;
     bool _has_next = false;
     Request _next;            // 排队的控制（只留最新的）/ the queued control (latest only)
+    bool _pause_after_seek = false; // 排队的 seek 之后补发暂停 / a pause goes after the queued seek
     float _next_speed = 0;    // 排队的倍速（0 表示没有）/ queued speed (0: none)
 };
 
@@ -131,6 +146,8 @@ public:
     void extSeekTo(uint32_t pos_ms);
     uint32_t getExtPositionMS() const;
     bool isExtPaused() const { return _ext.paused(); }
+    // 外接回放改成这个倍速是否真的要发控制 / Whether changing an external playback to this speed sends a control
+    bool isExtSpeedChange(float speed) const { return _ext.changesSpeed(speed); }
 
 protected:
     // 派生类回调函数  [AUTO-TRANSLATED:61e20903]

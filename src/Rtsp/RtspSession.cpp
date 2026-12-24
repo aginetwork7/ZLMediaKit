@@ -110,6 +110,13 @@ static bool loadRtspAuthFile(const string &path, string &username, string &passw
         return false;
     }
 
+    // 类型不对的字段按缺失处理：jsoncpp 的 asString / asBool 遇到类型不符会抛异常，会让每次鉴权都失败
+    // A field of the wrong type counts as missing: jsoncpp's asString / asBool throw on a type mismatch, which would
+    // fail every authentication
+    if (!root.isObject() || !root["username"].isString() || !root["password"].isString()) {
+        ErrorL << "rtsp authFile missing username/password: " << path;
+        return false;
+    }
     auto new_username = root["username"].asString();
     auto new_password = root["password"].asString();
     if (new_username.empty() || new_password.empty()) {
@@ -121,6 +128,13 @@ static bool loadRtspAuthFile(const string &path, string &username, string &passw
     auto &users = root["app_users"];
     if (users.isArray()) {
         for (auto &u : users) {
+            // 类型不对的条目只忽略这一条，不影响主账号和其他条目 / A badly typed entry is ignored on its own, the main
+            // account and the other entries keep working
+            if (!u.isObject() || !u["app"].isString() || !u["username"].isString() || !u["password"].isString()
+                || !(u["mask_only"].isNull() || u["mask_only"].isBool())) {
+                WarnL << "rtsp authFile: malformed app_users entry ignored: " << path;
+                continue;
+            }
             RtspAppUser au;
             au.app = u["app"].asString();
             au.username = u["username"].asString();
@@ -1311,7 +1325,8 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         // 都保持原倍速，不断开会话；
         // edge-mask 接受后重入本函数，用掉这次接受的倍速（_mask_granted_speed）再真正改倍速
         // Masked replay: ask edge-mask before changing speed (re-admission at the new speed). 453 when there is no room,
-        // 503 for other reasons, both keeping the old speed and the session; once accepted this function is re-entered
+        // 507 when the device is short of resources, 503 for other reasons (see MaskProto::refusalStatus), all keeping
+        // the old speed and the session; once accepted this function is re-entered
         // and uses up the accepted speed (_mask_granted_speed) to really change speed
         const bool granted = _mask_granted_speed == (float)speed;
         _mask_granted_speed = kNoGrantedSpeed;

@@ -198,6 +198,11 @@ bool RtspPlayer::handleResponse(const std::string &cmd, const Parser &parser, se
         if (newUrl.empty()) {
             throw std::runtime_error("未找到Location字段(跳转url)");
         }
+        if ((*this)[Client::kNoRedirect].as<bool>()) {
+            // 外接设备拉流不跟随跳转（Client::kNoRedirect）
+            // External-device pulls do not follow redirects (Client::kNoRedirect)
+            throw std::runtime_error(StrPrinter << cmd << ":" << parser.status() << " redirect refused");
+        }
         play(newUrl);
         return false;
     }
@@ -639,7 +644,28 @@ bool ExtPlaybackControl::seek(uint32_t pos_ms, uint64_t now_ms, Request &out) {
     return submit(Op::kSeek, pos_ms, now_ms, out);
 }
 
+float ExtPlaybackControl::effectiveSpeed() const {
+    if (_next_speed > 0) {
+        return _next_speed;
+    }
+    if (_inflight && _current.op == Op::kSpeed) {
+        return _current.speed;
+    }
+    return _speed;
+}
+
+bool ExtPlaybackControl::changesSpeed(float speed) const {
+    // 和排队的一样，或和在途的一样（这时撤掉排队的就行）都不用发 / Equal to the queued one, or to the one in flight
+    // (dropping the queued one is enough), sends nothing
+    return speed != effectiveSpeed() && !(_inflight && _current.op == Op::kSpeed && speed == _current.speed);
+}
+
 bool ExtPlaybackControl::speed(float speed, uint64_t now_ms, Request &out) {
+    if (!changesSpeed(speed)) {
+        // 已经是（或马上是）这个倍速，排队的另一个倍速撤掉 / Already (or about to be) at this speed: drop another queued one
+        _next_speed = 0;
+        return false;
+    }
     if (_inflight) {
         _next_speed = speed;
         return false;
@@ -655,7 +681,14 @@ bool ExtPlaybackControl::speed(float speed, uint64_t now_ms, Request &out) {
 // pos_ms 为 kExtCurrentPosition 表示发送时的当前位置（恢复）/ pos_ms kExtCurrentPosition means the position when it is sent (resume)
 bool ExtPlaybackControl::submit(Op op, uint32_t pos_ms, uint64_t now_ms, Request &out) {
     if (_inflight) {
+        if (hasQueuedSeek() && !(op == Op::kSeek && pos_ms != kExtCurrentPosition)) {
+            // 排队的 seek 留着：暂停在它之后补发，恢复由它的 PLAY 完成（顺带撤掉补发的暂停）
+            // Keep the queued seek: a pause goes after it, a resume is its own PLAY (dropping a pause queued after it)
+            _pause_after_seek = op == Op::kPause;
+            return false;
+        }
         _has_next = true;
+        _pause_after_seek = false;
         _next = Request();
         _next.op = op;
         _next.pos_ms = pos_ms;
@@ -715,7 +748,16 @@ bool ExtPlaybackControl::takeNext(uint64_t now_ms, Request &out) {
     if (_has_next) {
         _has_next = false;
         auto next = _next;
-        return submit(next.op, next.pos_ms, now_ms, out);
+        auto pause_after = _pause_after_seek;
+        _pause_after_seek = false;
+        auto sent = submit(next.op, next.pos_ms, now_ms, out);
+        if (sent && pause_after) {
+            // seek 回复后再暂停 / Pause once the seek is answered
+            _has_next = true;
+            _next = Request();
+            _next.op = Op::kPause;
+        }
+        return sent;
     }
     if (_next_speed > 0) {
         auto next_speed = _next_speed;
@@ -728,7 +770,12 @@ bool ExtPlaybackControl::takeNext(uint64_t now_ms, Request &out) {
 void ExtPlaybackControl::abort() {
     _inflight = false;
     _has_next = false;
+    _pause_after_seek = false;
     _next_speed = 0;
+}
+
+bool ExtPlaybackControl::hasQueuedSeek() const {
+    return _has_next && _next.op == Op::kSeek && _next.pos_ms != kExtCurrentPosition;
 }
 
 uint32_t ExtPlaybackControl::position(uint64_t now_ms) const {
@@ -781,7 +828,14 @@ ExtPlaybackWindow ExtPlaybackWindow::parse(const mINI &options) {
 }
 
 void RtspPlayer::handleResPAUSE(const Parser &parser, int type) {
+    // 后面还排着一个 seek 时，这次的确认不是最终位置，不报“已定位”（打码流等后面那个 seek 的确认）
+    // With another seek queued behind, this confirmation is not the final position: it is not reported as positioned
+    // (the masked stream waits for that seek's confirmation)
+    const bool superseded = isExtPlayback() && type == type_seek && _ext.hasQueuedSeek();
     if (isExtPlayback() && !extOnReply(parser.status() == "200", type == type_pause ? "pause" : "seek", parser)) {
+        return;
+    }
+    if (superseded && parser.status() == "200") {
         return;
     }
     if (parser.status() != "200") {

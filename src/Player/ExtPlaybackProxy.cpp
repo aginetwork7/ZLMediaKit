@@ -107,8 +107,10 @@ bool ExtPlaybackProxy::speed(MediaSource &sender, float speed) {
         return false;
     }
     forward("speed", [speed](RtspPlayer &player) {
+        // 倍速没变时不发控制，也不关掉重拉 / An unchanged speed sends no control and keeps re-pulling enabled
+        bool sends = player.isExtSpeedChange(speed);
         player.speed(speed);
-        return true;
+        return sends;
     });
     return true;
 }

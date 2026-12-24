@@ -1088,9 +1088,9 @@ bool MaskSource::seekExtPlayback(const MediaSource::Ptr &src, uint32_t stamp) {
         if (self->_ext_seek_timer) {
             self->_ext_seek_timer->cancel();
         }
-        GET_CONFIG(int, reply_timeout_ms, Mask::kOpenTimeoutMS);
+        GET_CONFIG(int, seek_timeout_ms, Mask::kExtSeekTimeoutMS);
         weak_ptr<MaskSource> weak_self = self;
-        self->_ext_seek_timer = self->_poller->doDelayTask(reply_timeout_ms, [weak_self]() -> uint64_t {
+        self->_ext_seek_timer = self->_poller->doDelayTask(seek_timeout_ms, [weak_self]() -> uint64_t {
             auto strong_self = weak_self.lock();
             if (strong_self && strong_self->_await_ext_position) {
                 strong_self->shutdown("external playback seek not confirmed");

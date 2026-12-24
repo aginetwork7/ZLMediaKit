@@ -290,6 +290,7 @@ const string kEnable = MASK_FIELD "enable";
 const string kSocketPath = MASK_FIELD "socketPath";
 const string kPlayWaitSec = MASK_FIELD "playWaitSec";
 const string kOpenTimeoutMS = MASK_FIELD "openTimeoutMS";
+const string kExtSeekTimeoutMS = MASK_FIELD "extSeekTimeoutMS";
 const string kStallTimeoutMS = MASK_FIELD "stallTimeoutMS";
 const string kMaxPendingFrames = MASK_FIELD "maxPendingFrames";
 
@@ -298,6 +299,7 @@ static onceToken token([]() {
     mINI::Instance()[kSocketPath] = "/opt/media/edge-mask/edge-mask.sock";
     mINI::Instance()[kPlayWaitSec] = 10;
     mINI::Instance()[kOpenTimeoutMS] = 5000;
+    mINI::Instance()[kExtSeekTimeoutMS] = 25000;
     mINI::Instance()[kStallTimeoutMS] = 10000;
     mINI::Instance()[kMaxPendingFrames] = 60;
 });
@@ -462,6 +464,7 @@ const string kSchema = "schema";
 const string kLatency = "latency";
 const string kPassPhrase = "passPhrase";
 const string kCustomHeader = "custom_header";
+const string kNoRedirect = "no_redirect";
 } // namespace Client
 
 } // namespace mediakit

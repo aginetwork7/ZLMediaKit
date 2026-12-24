@@ -63,17 +63,21 @@ public:
     void flush(uint32_t epoch);
     // 改倍速：发 SPEED（新倍速 + 新 epoch），等 SPEED_ACK 后回调 cb 一次，cb 一定会被调用：
     // - ok=true：引擎已按新倍速重建；
-    // - ok=false、reason 以 busy 开头：引擎资源不够，会话保持原倍速；其他 reason：引擎拒绝（bad-request 等）、
-    //   上一个 SPEED 还没回复（pending）、会话已关闭（closed）、会话失败（超时等，同时走 onError，fail-closed）
+    // - ok=false、reason 以 busy 开头：名额不够，会话保持原倍速；overloaded：设备资源不够；其他 reason：引擎拒绝
+    //   （bad-request 等）、上一个 SPEED 还没回复（pending）、会话已关闭（closed）、会话失败（超时 timeout 等，同时走
+    //   onError，fail-closed）。RTSP 状态见 MaskProto::refusalStatus
     // Speed change: send SPEED (speed + new epoch) and call cb once with the SPEED_ACK; cb is always called:
     // - ok=true: the engine rebuilt the session at the new speed;
-    // - ok=false with a reason starting with busy: no room, the session keeps the old speed; any other reason: the
-    //   engine refused (bad-request etc.), a previous SPEED is still unanswered (pending), the session is closed
-    //   (closed), or the session failed (a timeout etc., also reported through onError, fail-closed)
+    // - ok=false with a reason starting with busy: no room, the session keeps the old speed; overloaded: the device is
+    //   short of resources; any other reason: the engine refused (bad-request etc.), a previous SPEED is still
+    //   unanswered (pending), the session is closed (closed), or the session failed (timeout etc., also reported
+    //   through onError, fail-closed). See MaskProto::refusalStatus for the RTSP status
     void requestSpeed(float speed, uint32_t epoch, int timeout_ms, SpeedCB cb);
     // 发送缓冲排空时回调（背压恢复用）/ Called when the send buffer drains (to resume after back-pressure)
     void setOnDrain(DrainCB cb);
-    // 正常结束：发 CLOSE 后断开，不再回调 / Graceful end: send CLOSE then disconnect, no further callbacks
+    // 正常结束：发 CLOSE 后断开。还在等 SPEED_ACK 的 SpeedCB 会在 close() 内同步回调一次 (false, "closed")，此后不再有任何回调
+    // Graceful end: send CLOSE then disconnect. A SpeedCB still waiting for SPEED_ACK is called once, synchronously
+    // inside close(), with (false, "closed"); no other callbacks follow
     void close();
 
     // 已排队未发出的消息数 / Messages queued but not yet written

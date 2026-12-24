@@ -475,10 +475,15 @@ extern const std::string kSocketPath;
 // It closes about 500 ms after the last viewer leaves (room for a seek to re-attach its reader): whether and how long
 // to keep it otherwise is up to the upstream puller
 extern const std::string kPlayWaitSec;
-// 等待 edge-mask 回复（OPEN_ACK、SPEED_ACK）以及外接回放 seek 后源确认新位置的超时（毫秒），超时都按失败关闭
-// Timeout (ms) for edge-mask's answers (OPEN_ACK, SPEED_ACK) and for an external playback source to confirm a seek;
-// each one fails closed
+// 等待 edge-mask 回复（OPEN_ACK、SPEED_ACK）的超时（毫秒），超时按失败关闭：PLAY / 改倍速回 503（见 MaskProto::refusalStatus）
+// Timeout (ms) for edge-mask's answers (OPEN_ACK, SPEED_ACK); it fails closed: PLAY / a speed change is answered 503
+// (see MaskProto::refusalStatus)
 extern const std::string kOpenTimeoutMS;
+// 外接回放 seek 后源确认新位置的超时（毫秒），超时关闭打码流。不能短于拉流代理的 RTSP 控制超时（Client::kTimeoutMS，
+// 默认 10 秒），seek 还可能排在一个在途的控制后面
+// Timeout (ms) for an external playback source to confirm a seek, then the masked stream closes. Not shorter than the
+// pull proxy's RTSP control timeout (Client::kTimeoutMS, 10 s by default); the seek may queue behind a control in flight
+extern const std::string kExtSeekTimeoutMS;
 // 已送帧但没有任何输出的最长时间（毫秒），超过按失败关闭 / Max time without output while frames are sent (ms)
 extern const std::string kStallTimeoutMS;
 // 发往 edge-mask、还没写进 socket 的帧数上限（每帧一条消息）：直播超过后丢到下一个关键帧；本机回放不丢帧，
@@ -701,6 +706,11 @@ extern const std::string kPassPhrase;
 extern const std::string kCustomHeader;
 // 指定采用什么播放协议
 extern const std::string kSchema;
+// RTSP 拉流不跟随 301/302 跳转，按失败处理（addStreamProxy 的 no_redirect=1）。外接设备的拉流代理（tinynvr 注册的
+// ext 流）用它：源地址只在注册时按白名单检查过，跳转目标没有，跟随跳转就能让媒体服务去连本机或白名单外的地址
+// An RTSP pull does not follow a 301 / 302 and fails instead (addStreamProxy no_redirect=1). Set on external-device
+// pulls (tinynvr's ext streams): only the registered source is checked against the allowlist, not a redirect target
+extern const std::string kNoRedirect;
 } // namespace Client
 } // namespace mediakit
 

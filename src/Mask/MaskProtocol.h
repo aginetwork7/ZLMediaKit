@@ -54,22 +54,33 @@ enum Type : uint8_t {
 // 引擎拒绝原因里表示“名额暂时不够、可重试”的那个（BUSY、SPEED_ACK 的 reason），RTSP 据此回 453（设备转 1077）
 // The refusal reason meaning "no room now, retry later" (BUSY and SPEED_ACK reason); RTSP answers it with 453
 constexpr const char kReasonBusy[] = "busy";
-// 设备资源不够、一时恢复不了（可用内存低于下限、主循环接不进会话、硬件编解码器分配失败），RTSP 回 507（设备转 1078）。
-// 引擎在限定时间内没回 OPEN_ACK / SPEED_ACK（reason timeout）也按这个处理：引擎卡住多半是设备资源耗尽
+// 设备资源不够、一时恢复不了（可用内存低于下限、主循环接不进会话、硬件编解码器分配失败），RTSP 回 507（设备转 1078）
 // The device is short of resources and will not recover soon (memory below the floor, a stuck main loop, hardware
-// codecs that cannot be allocated): RTSP answers 507. No OPEN_ACK / SPEED_ACK in time (reason timeout) counts as
-// well: a stuck engine is most likely an exhausted device
+// codecs that cannot be allocated): RTSP answers 507
 constexpr const char kReasonOverloaded[] = "overloaded";
+// 引擎在限定时间内没回 OPEN_ACK / SPEED_ACK。不能断定是设备资源不够（比如 edge-mask 还在启动、预热），按 503 处理
+// No OPEN_ACK / SPEED_ACK in time. It does not tell the device is short of resources (edge-mask may still be
+// starting or warming up), so it is answered 503
 constexpr const char kReasonTimeout[] = "timeout";
 
-// 引擎拒绝原因对应的 RTSP 状态行：名额不够 453，设备资源不够 507，其他（引擎不可用、会话出错、打码流已关闭）503
-// The RTSP status line for an engine refusal reason: 453 no room, 507 short of resources, 503 anything else
+// 引擎拒绝原因对应的 RTSP 状态行，打码 PLAY 和改倍速共用，拉流方（box rtsplib）按它区分：
+// - 453 Not Enough Bandwidth：名额不够（busy），稍后可重试，设备转 1077；
+// - 507 Insufficient Resources：设备资源不够（overloaded），设备转 1078。RTSP/1.0（RFC 2326）没有定义 507，借用 HTTP 的
+//   状态码，只在打码流上出现；
+// - 503 Service Unavailable：其他（引擎超时没回复、引擎不可用、会话出错、打码流已关闭），设备转 23003
+// The RTSP status line for an engine refusal reason, shared by masked PLAY and speed changes; the puller (box rtsplib)
+// tells them apart:
+// - 453 Not Enough Bandwidth: no room (busy), retry later; the device answers 1077;
+// - 507 Insufficient Resources: the device is short of resources (overloaded); the device answers 1078. RTSP/1.0
+//   (RFC 2326) has no 507: it is borrowed from HTTP and used on masked streams only;
+// - 503 Service Unavailable: anything else (no answer in time, engine unavailable, session error, masked stream
+//   closed); the device answers 23003
 inline const char *refusalStatus(const std::string &reason) {
     auto starts = [&reason](const char *prefix) { return reason.compare(0, strlen(prefix), prefix) == 0; };
     if (starts(kReasonBusy)) {
         return "453 Not Enough Bandwidth";
     }
-    if (starts(kReasonOverloaded) || starts(kReasonTimeout)) {
+    if (starts(kReasonOverloaded)) {
         return "507 Insufficient Resources";
     }
     return "503 Service Unavailable";

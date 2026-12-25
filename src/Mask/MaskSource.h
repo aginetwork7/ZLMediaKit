@@ -171,6 +171,7 @@ private:
     // External playback (ExtPlaybackProxy): frames are handled like live, seek / pause / speed go to the proxy and the
     // absolute time follows the positions it confirms
     bool _ext_playback = false;
+    uint32_t _ext_control_timeout_ms = 0; // 外接回放代理一个控制的超时 / the ext playback proxy's timeout of one control
     float _ext_duration_sec = 0;    // 外接回放 origin 到 end 的时长 / external playback length, origin to end
     MaskRequest _req;
     MediaTuple _out_tuple;

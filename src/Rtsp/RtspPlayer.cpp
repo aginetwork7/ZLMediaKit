@@ -467,6 +467,7 @@ void RtspPlayer::sendKeepAlive() {
         WarnL << "receive RTP packet before handleResPAUSE";
     }
     _on_keepalive_reponse = [](const Parser &parser) {};
+    _keepalive_cseq = _cseq_send;
     if (_supported_cmd.find("GET_PARAMETER") != _supported_cmd.end()) {
         // 支持GET_PARAMETER，用此命令保活  [AUTO-TRANSLATED:b45cd737]
         // Support GET_PARAMETER, use this command to keep alive
@@ -890,7 +891,15 @@ void RtspPlayer::onWholeRtspPacket(Parser &parser) {
     }
     try {
         decltype(_on_response) func;
-        _on_response.swap(func);
+        // 保活的回复只交给保活：不然它会被当成正在等的请求（如外接回放的 seek / 倍速）的回复，真正的回复反而被丢掉
+        // A keepalive's answer goes to the keepalive only: otherwise it would be taken as the answer of the request
+        // awaited (e.g. an external playback seek / speed) and the real answer dropped
+        auto keepalive = _keepalive_cseq && atoi(parser["CSeq"].data()) == (int)_keepalive_cseq;
+        if (keepalive) {
+            _keepalive_cseq = 0;
+        } else {
+            _on_response.swap(func);
+        }
         if (!func)
         {
             _on_keepalive_reponse.swap(func);

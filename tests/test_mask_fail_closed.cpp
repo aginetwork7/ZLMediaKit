@@ -1644,6 +1644,53 @@ void testRtspSession(const string &path) {
         CHECK_TRUE(RtspTestClient::status(seek_ok) == 200 && replay.events->position >= 10000);
     }
     {
+        // 打码回放：引擎接受改倍速后重入 PLAY，只回一次 200（原 CSeq、带 Scale），源按新倍速走，不再问引擎；之后的 PLAY
+        // 不会因为还在等而回 455。带 Range 的改倍速同样只回一次 200
+        // Masked replay: once the engine grants a speed the PLAY is re-entered and answered 200 exactly once (its own
+        // CSeq, with Scale), the source takes the speed and the engine is not asked again; a later PLAY is not answered
+        // 455 as if still pending. A speed change with a Range is answered 200 once as well
+        GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+        FakeEngine engine(path, echoMasked);
+        TestSource replay(replay_app, "rtsp_replay_speed", true);
+        CHECK_TRUE(waitUntil([&]() { return replay.find() != nullptr; }, 5000));
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, replay_app + "/rtsp_replay_speed", tcp);
+        CHECK_TRUE(RtspTestClient::status(setup) == 200);
+        auto session_hdr = "Session: " + RtspTestClient::header(setup, "Session") + "\r\n";
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/" + replay_app + "/rtsp_replay_speed?mask=true";
+        CHECK_TRUE(RtspTestClient::status(client.request("PLAY", url, session_hdr)) == 200);
+        auto speed = client.request("PLAY", url, session_hdr + "Scale: 2\r\n");
+        CHECK_TRUE(RtspTestClient::status(speed) == 200 && client.lastCSeqOk);
+        CHECK_TRUE(RtspTestClient::header(speed, "Scale") == "2");
+        CHECK_TRUE(replay.events->last_speed == 2.0f);
+        CHECK_TRUE(engine.count(MaskProto::kSpeed) == 1);
+        auto again = client.request("PLAY", url, session_hdr);
+        CHECK_TRUE(RtspTestClient::status(again) == 200 && client.lastCSeqOk);
+        auto with_range = client.request("PLAY", url, session_hdr + "Scale: 4\r\nRange: npt=10.000-\r\n");
+        CHECK_TRUE(RtspTestClient::status(with_range) == 200 && client.lastCSeqOk);
+        CHECK_TRUE(replay.events->last_speed == 4.0f && replay.events->position >= 10000);
+        CHECK_TRUE(engine.count(MaskProto::kSpeed) == 2);
+    }
+    {
+        // 打码回放：引擎接受了倍速，源却改不成：回一次 503（原 CSeq）/ Masked replay: the engine granted the speed but
+        // the source refuses it: answered 503 once (its own CSeq)
+        GET_CONFIG(string, replay_app, Rtsp::kReplayAppName);
+        FakeEngine engine(path, echoMasked);
+        TestSource replay(replay_app, "rtsp_replay_refuse", true);
+        CHECK_TRUE(waitUntil([&]() { return replay.find() != nullptr; }, 5000));
+        RtspTestClient client(port);
+        auto setup = describeSetup(client, replay_app + "/rtsp_replay_refuse", tcp);
+        CHECK_TRUE(RtspTestClient::status(setup) == 200);
+        auto session_hdr = "Session: " + RtspTestClient::header(setup, "Session") + "\r\n";
+        auto url = "rtsp://127.0.0.1:" + to_string(port) + "/" + replay_app + "/rtsp_replay_refuse?mask=true";
+        CHECK_TRUE(RtspTestClient::status(client.request("PLAY", url, session_hdr)) == 200);
+        replay.events->speed_ok = false;
+        auto speed = client.request("PLAY", url, session_hdr + "Scale: 2\r\n");
+        CHECK_TRUE(RtspTestClient::status(speed) == 503 && client.lastCSeqOk);
+        CHECK_TRUE(RtspTestClient::header(speed, "Scale").empty());
+        CHECK_TRUE(engine.count(MaskProto::kSpeed) == 1);
+    }
+    {
         // 网络慢：握手总共超过 playWaitSec，但每一步之间没超过，打码流一直等到 PLAY；之后没人再请求就照常回收
         // A slow network: the handshake takes longer than playWaitSec in total but no single step does, so the masked
         // stream waits for the PLAY; once nobody asks for it any more it is reclaimed as before
@@ -1907,6 +1954,330 @@ void testNoRedirect(const EventPoller::Ptr &poller) {
     CHECK_TRUE(followed.second > 0);
 }
 
+// 外接回放源（假的 RTSP 回放服务器）：记下每个请求；PLAY / PAUSE 按脚本回复（可延迟、可不回），保活立即回 200，
+// 开始播放后每 40 毫秒发一个 RTP 包（让拉流端按心跳发保活）
+// A fake external playback source (an RTSP playback server): every request is noted; PLAY / PAUSE are answered as
+// scripted (delayed, or never), keepalives at once with 200, and once playing an RTP packet goes every 40 ms (so the
+// puller sends its keepalives on the beat)
+struct ExtSourceRequest {
+    string method, range, scale;
+    uint64_t at_ms = 0; // 收到的时间 / when received
+};
+
+struct ExtSourceScript {
+    mutex mtx;
+    vector<ExtSourceRequest> requests;
+    // 第 n 个控制（首次 PLAY 之后的 PLAY / PAUSE，从 0 数）的回复码，-1 不回；回复延迟（毫秒）
+    // Status of the n-th control (PLAY / PAUSE after the first PLAY, from 0), -1 never answers; and its delay (ms)
+    function<int(int n, const ExtSourceRequest &)> status = [](int, const ExtSourceRequest &) { return 200; };
+    function<int(int n, const ExtSourceRequest &)> delay_ms = [](int, const ExtSourceRequest &) { return 0; };
+    vector<uint64_t> replied_at; // 每个控制回复发出的时间 / when each control's answer went out
+
+    void reset() {
+        lock_guard<mutex> lck(mtx);
+        requests.clear();
+        replied_at.clear();
+        status = [](int, const ExtSourceRequest &) { return 200; };
+        delay_ms = [](int, const ExtSourceRequest &) { return 0; };
+    }
+    vector<ExtSourceRequest> controls() {
+        lock_guard<mutex> lck(mtx);
+        vector<ExtSourceRequest> out;
+        bool first_play = true;
+        for (auto &r : requests) {
+            if (r.method == "PAUSE" || r.method == "PLAY") {
+                if (r.method == "PLAY" && first_play) {
+                    first_play = false;
+                    continue;
+                }
+                out.push_back(r);
+            }
+        }
+        return out;
+    }
+    size_t keepalives() {
+        lock_guard<mutex> lck(mtx);
+        size_t n = 0;
+        for (auto &r : requests) {
+            n += r.method == "GET_PARAMETER" || r.method == "OPTIONS";
+        }
+        return n;
+    }
+};
+static ExtSourceScript g_ext_src;
+
+class ExtSourceSession : public Session {
+public:
+    using Session::Session;
+    void onRecv(const Buffer::Ptr &buf) override {
+        _buf.append(buf->data(), buf->size());
+        size_t end;
+        while ((end = _buf.find("\r\n\r\n")) != string::npos) {
+            auto req = _buf.substr(0, end + 4);
+            _buf.erase(0, end + 4);
+            handle(req);
+        }
+    }
+    void onError(const SockException &) override {}
+    void onManager() override {}
+
+private:
+    static string header(const string &req, const string &name) {
+        auto pos = req.find("\r\n" + name + ":");
+        if (pos == string::npos) {
+            return "";
+        }
+        pos += name.size() + 3;
+        while (pos < req.size() && req[pos] == ' ') {
+            ++pos;
+        }
+        return req.substr(pos, req.find("\r\n", pos) - pos);
+    }
+
+    void reply(const string &cseq, int status, const string &extra = "", const string &body = "") {
+        SockSender::send("RTSP/1.0 " + to_string(status) + (status == 200 ? " OK" : " Error") + "\r\nCSeq: " + cseq +
+                         "\r\nSession: 1234\r\n" + extra + "Content-Length: " + to_string(body.size()) + "\r\n\r\n" + body);
+    }
+
+    void handle(const string &req) {
+        ExtSourceRequest r;
+        r.method = req.substr(0, req.find(' '));
+        r.range = header(req, "Range");
+        r.scale = header(req, "Scale");
+        r.at_ms = getCurrentMillisecond();
+        auto cseq = header(req, "CSeq");
+        int n = -1;
+        int status = 200, delay = 0;
+        {
+            lock_guard<mutex> lck(g_ext_src.mtx);
+            g_ext_src.requests.push_back(r);
+            if (r.method == "PLAY" || r.method == "PAUSE") {
+                if (r.method == "PLAY" && !_played) {
+                    _played = true;
+                } else {
+                    n = _controls++;
+                    status = g_ext_src.status(n, r);
+                    delay = g_ext_src.delay_ms(n, r);
+                }
+            }
+        }
+        if (r.method == "OPTIONS") {
+            reply(cseq, 200, "Public: OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, GET_PARAMETER, TEARDOWN\r\n");
+        } else if (r.method == "DESCRIBE") {
+            auto url = req.substr(req.find(' ') + 1);
+            url = url.substr(0, url.find(' '));
+            string sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=ext\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n"
+                         "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
+            reply(cseq, 200, "Content-Base: " + url + "/\r\nContent-Type: application/sdp\r\n", sdp);
+        } else if (r.method == "SETUP") {
+            reply(cseq, 200, "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
+        } else if (n < 0) {
+            reply(cseq, 200); // 首次 PLAY、保活、TEARDOWN / the first PLAY, keepalives, TEARDOWN
+            if (r.method == "PLAY") {
+                sendRtp();
+            }
+        } else if (status >= 0) {
+            weak_ptr<ExtSourceSession> weak_self = static_pointer_cast<ExtSourceSession>(shared_from_this());
+            getPoller()->doDelayTask(delay, [weak_self, cseq, status]() -> uint64_t {
+                if (auto strong_self = weak_self.lock()) {
+                    {
+                        lock_guard<mutex> lck(g_ext_src.mtx);
+                        g_ext_src.replied_at.push_back(getCurrentMillisecond());
+                    }
+                    strong_self->reply(cseq, status);
+                }
+                return 0;
+            });
+        }
+    }
+
+    void sendRtp() {
+        weak_ptr<ExtSourceSession> weak_self = static_pointer_cast<ExtSourceSession>(shared_from_this());
+        getPoller()->doDelayTask(40, [weak_self]() -> uint64_t {
+            auto strong_self = weak_self.lock();
+            if (!strong_self) {
+                return 0;
+            }
+            auto seq = strong_self->_seq++;
+            uint32_t stamp = seq * 3600;
+            string rtp(12, '\0');
+            rtp[0] = (char)0x80;
+            rtp[1] = 96;
+            rtp[2] = (char)(seq >> 8);
+            rtp[3] = (char)seq;
+            for (int i = 0; i < 4; ++i) {
+                rtp[4 + i] = (char)(stamp >> (24 - 8 * i));
+            }
+            rtp[11] = 1;
+            rtp += string("\x41\x9a\x00\x10", 4); // 一个 P 帧切片 / one P-slice NAL
+            string frame = "$";
+            frame += '\0';
+            frame += (char)(rtp.size() >> 8);
+            frame += (char)rtp.size();
+            strong_self->SockSender::send(frame + rtp);
+            return 40;
+        });
+    }
+
+    string _buf;
+    bool _played = false;
+    int _controls = 0;
+    uint16_t _seq = 1;
+};
+
+// 外接回放的 RTSP 控制链路（RtspPlayer 对着假的回放源）：被后来的 seek 取代的确认不报定位、seek / 倍速被拒和没回复都结束拉流、
+// 回复后才发排队的下一个、保活的回复不会被当成控制的确认
+// The external playback RTSP control path (RtspPlayer against a fake playback source): a confirmation superseded by a
+// later seek is not reported as positioned, a refused or unanswered seek / speed ends the pull, the queued next
+// control goes only after the answer, and a keepalive's answer is never taken as a control's
+void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
+    auto server = make_shared<TcpServer>();
+    server->start<ExtSourceSession>(0, "127.0.0.1");
+    auto url = "rtsp://127.0.0.1:" + to_string(server->getPort()) + "/ext/playback";
+
+    struct Run {
+        RtspPlayerImp::Ptr player;
+        shared_ptr<atomic<bool>> played = make_shared<atomic<bool>>(false);
+        shared_ptr<atomic<int>> positioned = make_shared<atomic<int>>(0);
+        shared_ptr<atomic<int>> positioned_early = make_shared<atomic<int>>(0); // 早于源的回复 / before the source answered
+        shared_ptr<atomic<int>> shutdown_code = make_shared<atomic<int>>(-1);
+    };
+    auto start = [&](int beat_ms) {
+        g_ext_src.reset();
+        Run run;
+        poller->sync([&]() {
+            run.player = make_shared<RtspPlayerImp>(poller);
+            auto &p = *run.player;
+            p[Client::kRtpType] = Rtsp::RTP_TCP;
+            p[Client::kTimeoutMS] = 800;
+            p[Client::kMediaTimeoutMS] = 60000;
+            p[Client::kWaitTrackReady] = false;
+            p[Client::kBeatIntervalMS] = beat_ms;
+            p[Client::kRtspBeatType] = 2; // 只发信令保活 / command keepalives only
+            p["ext_playback_begin"] = 1700000000;
+            p["ext_playback_end"] = 1700003600;
+            p["ext_playback_range"] = "npt";
+            auto played = run.played;
+            auto positioned = run.positioned;
+            auto early = run.positioned_early;
+            auto code = run.shutdown_code;
+            p.setOnPlayResult([played](const SockException &ex) { *played = !ex; });
+            p.setOnResume([positioned, early]() {
+                lock_guard<mutex> lck(g_ext_src.mtx);
+                if (g_ext_src.replied_at.empty()) {
+                    ++*early;
+                }
+                ++*positioned;
+            });
+            p.setOnShutdown([code](const SockException &ex) { *code = ex.getErrCode(); });
+            p.play(url);
+        });
+        CHECK_TRUE(waitUntil([&]() { return run.played->load(); }, 3000));
+        return run;
+    };
+    auto stop = [&](Run &run) { poller->sync([&]() { run.player = nullptr; }); };
+    auto onPoller = [&](Run &run, function<void(RtspPlayer &)> fn) {
+        auto player = run.player;
+        poller->sync([&]() { fn(*player); });
+    };
+
+    {
+        // 两次快速 seek：第二个等第一个回复后才发，只报一次定位（第二个的）/ Two quick seeks: the second goes after the
+        // first's answer, and positioned is reported once (for the second)
+        auto run = start(60000);
+        g_ext_src.delay_ms = [](int n, const ExtSourceRequest &) { return n == 0 ? 300 : 0; };
+        onPoller(run, [](RtspPlayer &p) {
+            p.extSeekTo(10000);
+            p.extSeekTo(20000);
+        });
+        CHECK_TRUE(waitUntil([&]() { return run.positioned->load() == 1; }, 3000));
+        sleepMS(200);
+        auto controls = g_ext_src.controls();
+        CHECK_TRUE(controls.size() == 2);
+        if (controls.size() == 2) {
+            CHECK_TRUE(controls[0].range == "npt=10.00-" && controls[1].range == "npt=20.00-");
+            lock_guard<mutex> lck(g_ext_src.mtx);
+            CHECK_TRUE(!g_ext_src.replied_at.empty() && controls[1].at_ms >= g_ext_src.replied_at[0]);
+        }
+        CHECK_TRUE(run.positioned->load() == 1 && run.shutdown_code->load() == -1);
+        stop(run);
+    }
+    {
+        // 暂停排在 seek 后面：PAUSE 等 seek 的 200 回了才发 / A pause queued behind a seek: the PAUSE goes only after
+        // the seek's 200
+        auto run = start(60000);
+        g_ext_src.delay_ms = [](int n, const ExtSourceRequest &) { return n == 0 ? 300 : 0; };
+        onPoller(run, [](RtspPlayer &p) {
+            p.extSeekTo(10000);
+            p.pause(true);
+        });
+        CHECK_TRUE(waitUntil([&]() { return g_ext_src.controls().size() == 2; }, 3000));
+        auto controls = g_ext_src.controls();
+        if (controls.size() == 2) {
+            CHECK_TRUE(controls[0].method == "PLAY" && controls[1].method == "PAUSE");
+            lock_guard<mutex> lck(g_ext_src.mtx);
+            CHECK_TRUE(!g_ext_src.replied_at.empty() && controls[1].at_ms >= g_ext_src.replied_at[0]);
+        }
+        stop(run);
+    }
+    {
+        // seek 被拒：结束拉流 / A refused seek ends the pull
+        auto run = start(60000);
+        g_ext_src.status = [](int, const ExtSourceRequest &) { return 457; };
+        onPoller(run, [](RtspPlayer &p) { p.extSeekTo(10000); });
+        CHECK_TRUE(waitUntil([&]() { return run.shutdown_code->load() != -1; }, 3000));
+        CHECK_TRUE(run.positioned->load() == 0);
+        stop(run);
+    }
+    {
+        // 倍速被拒：结束拉流 / A refused speed ends the pull
+        auto run = start(60000);
+        g_ext_src.status = [](int, const ExtSourceRequest &) { return 453; };
+        onPoller(run, [](RtspPlayer &p) { p.speed(2.0f); });
+        CHECK_TRUE(waitUntil([&]() { return run.shutdown_code->load() != -1; }, 3000));
+        auto controls = g_ext_src.controls();
+        CHECK_TRUE(controls.size() == 1 && !controls.empty() && controls[0].scale == "2");
+        stop(run);
+    }
+    {
+        // seek 一直没回复：控制超时后结束拉流 / A seek never answered ends the pull at the control timeout
+        auto run = start(60000);
+        g_ext_src.status = [](int, const ExtSourceRequest &) { return -1; };
+        onPoller(run, [](RtspPlayer &p) { p.extSeekTo(10000); });
+        CHECK_TRUE(waitUntil([&]() { return run.shutdown_code->load() != -1; }, 3000));
+        CHECK_TRUE(run.shutdown_code->load() == Err_timeout);
+        stop(run);
+    }
+    {
+        // seek 慢、期间保活照常：保活的 200 不算 seek 的确认，定位在源真正回复之后才报
+        // A slow seek with keepalives going on meanwhile: a keepalive's 200 is not the seek's confirmation, positioned
+        // is reported only after the source really answered
+        auto run = start(100);
+        g_ext_src.delay_ms = [](int, const ExtSourceRequest &) { return 700; };
+        auto before = g_ext_src.keepalives();
+        onPoller(run, [](RtspPlayer &p) { p.extSeekTo(10000); });
+        CHECK_TRUE(waitUntil([&]() { return run.positioned->load() == 1; }, 3000));
+        CHECK_TRUE(g_ext_src.keepalives() > before);
+        CHECK_TRUE(run.positioned_early->load() == 0);
+        CHECK_TRUE(run.shutdown_code->load() == -1);
+        stop(run);
+    }
+    {
+        // 慢 seek 最后被拒、期间有保活：照样结束拉流（拒绝不会被保活的回复顶掉）/ A slow seek finally refused, with
+        // keepalives meanwhile: the pull still ends (the refusal is not displaced by a keepalive's answer)
+        auto run = start(100);
+        g_ext_src.delay_ms = [](int, const ExtSourceRequest &) { return 700; };
+        g_ext_src.status = [](int, const ExtSourceRequest &) { return 457; };
+        auto before = g_ext_src.keepalives();
+        onPoller(run, [](RtspPlayer &p) { p.extSeekTo(10000); });
+        CHECK_TRUE(waitUntil([&]() { return run.shutdown_code->load() != -1; }, 3000));
+        CHECK_TRUE(g_ext_src.keepalives() > before);
+        CHECK_TRUE(run.positioned->load() == 0);
+        stop(run);
+    }
+    server = nullptr;
+}
+
 #ifdef ENABLE_MP4
 // 只有回放 app 下的回放地址才打开本机录像：其他 app（如 ext）下同样形状的 stream id 按普通流查找，不进回放工厂
 // Only replay urls under the replay app open local recordings: a stream id of the same shape under another app (e.g.
@@ -1972,6 +2343,7 @@ int main() {
     testRtspSession(path);
     testRtspAppUsers(path);
     testNoRedirect(poller);
+    testExtPlaybackRtsp(poller);
 #ifdef ENABLE_MP4
     testReplayAppGuard(poller);
 #endif

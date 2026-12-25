@@ -410,6 +410,7 @@ void MaskSource::setupExtPlayback(const MediaSource::Ptr &src) {
     // 第一个输出关键帧就是注册的起点 / The first output keyframe is the registered begin
     _ext_anchor_ms = ext->beginMS();
     _ext_anchor_pending = true;
+    _ext_control_timeout_ms = ext->controlTimeoutMS();
     if (ext->endMS() > ext->originMS()) {
         _ext_duration_sec = (ext->endMS() - ext->originMS()) / 1000.0f;
     }
@@ -775,7 +776,12 @@ void MaskSource::onMergedVideo(uint64_t dts, uint64_t pts, const Buffer::Ptr &bu
 
 void MaskSource::sendToEngine(uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
     _client->sendFrame(_epoch, key_frame, pts, buffer->data(), buffer->size());
-    ++_sent_since_output;
+    if (_sent_since_output++ == 0) {
+        // 卡住从开始送帧算起，不从 seek / 上一次输出算起：seek 后源确认和等关键帧的时间不算
+        // A stall counts from when sending resumes, not from the seek / the last output: the time the source takes to
+        // confirm a seek and to reach a keyframe does not count
+        _last_output.resetTime();
+    }
 }
 
 // 回放源在 RTP 扩展头里带每帧的绝对时间（窗口起点 + 会话 NPT），拉流端（edgebox）用它显示和定位播放进度；
@@ -1088,7 +1094,12 @@ bool MaskSource::seekExtPlayback(const MediaSource::Ptr &src, uint32_t stamp) {
         if (self->_ext_seek_timer) {
             self->_ext_seek_timer->cancel();
         }
-        GET_CONFIG(int, seek_timeout_ms, Mask::kExtSeekTimeoutMS);
+        GET_CONFIG(int, configured_ms, Mask::kExtSeekTimeoutMS);
+        // 不短于代理的控制超时：seek 可能排在一个在途的控制后面，两个都要等满，再留 5 秒余量
+        // Never shorter than the proxy's control timeout: the seek may queue behind a control in flight and both may
+        // take their full time, plus 5 s to spare
+        uint64_t seek_timeout_ms = std::max<uint64_t>(configured_ms > 0 ? configured_ms : 0,
+                                                      2ull * self->_ext_control_timeout_ms + 5000);
         weak_ptr<MaskSource> weak_self = self;
         self->_ext_seek_timer = self->_poller->doDelayTask(seek_timeout_ms, [weak_self]() -> uint64_t {
             auto strong_self = weak_self.lock();

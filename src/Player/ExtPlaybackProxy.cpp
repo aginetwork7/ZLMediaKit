@@ -9,6 +9,7 @@
  */
 
 #include "ExtPlaybackProxy.h"
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 #include "Rtsp/RtspPlayer.h"
@@ -72,6 +73,13 @@ void ExtPlaybackProxy::play(const string &url) {
     PlayerProxy::play(url);
 }
 
+uint32_t ExtPlaybackProxy::controlTimeoutMS() const {
+    auto &opts = static_cast<const toolkit::mINI &>(*this);
+    auto it = opts.find(Client::kTimeoutMS);
+    auto timeout_ms = it == opts.end() ? 0 : it->second.as<int>();
+    return timeout_ms > 0 ? timeout_ms : 10 * 1000;
+}
+
 shared_ptr<RtspPlayer> ExtPlaybackProxy::rtspPlayer() const {
     auto rtsp = dynamic_pointer_cast<RtspPlayer>(getDelegate());
     return rtsp && rtsp->isExtPlayback() ? rtsp : nullptr;
@@ -85,7 +93,7 @@ bool ExtPlaybackProxy::seekTo(MediaSource &sender, uint32_t stamp) {
         WarnL << "ext playback seek beyond the window: " << _key << " position " << stamp;
         return false;
     }
-    forward("seek", [stamp](RtspPlayer &player) {
+    forward(sender, "seek", true, [stamp](RtspPlayer &player) {
         player.extSeekTo(stamp);
         return true;
     });
@@ -93,7 +101,8 @@ bool ExtPlaybackProxy::seekTo(MediaSource &sender, uint32_t stamp) {
 }
 
 bool ExtPlaybackProxy::pause(MediaSource &sender, bool pause) {
-    forward("pause", [pause](RtspPlayer &player) {
+    // 没暂停时的恢复不改变什么，送不到也无妨 / A resume while not paused changes nothing, dropping it is harmless
+    forward(sender, "pause", pause, [pause](RtspPlayer &player) {
         // 没暂停时的“恢复”什么也不发（拉流端每次 PLAY 都会带一次）/ A resume while not paused sends nothing (every PLAY of the puller brings one)
         bool sends = pause || player.isExtPaused();
         player.pause(pause);
@@ -103,10 +112,10 @@ bool ExtPlaybackProxy::pause(MediaSource &sender, bool pause) {
 }
 
 bool ExtPlaybackProxy::speed(MediaSource &sender, float speed) {
-    if (speed <= 0) {
+    if (!std::isfinite(speed) || speed <= 0) {
         return false;
     }
-    forward("speed", [speed](RtspPlayer &player) {
+    forward(sender, "speed", true, [speed](RtspPlayer &player) {
         // 倍速没变时不发控制，也不关掉重拉 / An unchanged speed sends no control and keeps re-pulling enabled
         bool sends = player.isExtSpeedChange(speed);
         player.speed(speed);
@@ -115,18 +124,29 @@ bool ExtPlaybackProxy::speed(MediaSource &sender, float speed) {
     return true;
 }
 
-void ExtPlaybackProxy::forward(const char *what, function<bool(RtspPlayer &player)> op) {
+void ExtPlaybackProxy::forward(MediaSource &sender, const char *what, bool must_deliver, function<bool(RtspPlayer &player)> op) {
     weak_ptr<ExtPlaybackProxy> weak_self = static_pointer_cast<ExtPlaybackProxy>(shared_from_this());
+    weak_ptr<MediaSource> weak_src = sender.shared_from_this();
     string name = what;
-    getPoller()->async([weak_self, name, op]() {
+    getPoller()->async([weak_self, weak_src, name, must_deliver, op]() {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
         }
         auto rtsp = strong_self->rtspPlayer();
         if (!rtsp) {
-            // 正在重连：打码流等不到确认会自行关闭 / Reconnecting: the masked stream closes itself when no confirmation comes
-            WarnL << "ext playback " << name << " dropped, the source is not playing: " << strong_self->_key;
+            if (!must_deliver) {
+                return;
+            }
+            // 正在重连，控制送不到：倍速、暂停没有确认，打码流不会自己关，所以结束拉流（打码流随之关闭），不让两边对不上
+            // Reconnecting, the control cannot be delivered: speed and pause are not confirmed, so the masked stream
+            // would not close by itself. End the pull (the masked stream closes with it) instead of letting them disagree
+            WarnL << "ext playback " << name << " dropped, the source is not playing, ending the pull: " << strong_self->_key;
+            strong_self->disableRetry();
+            if (auto src = weak_src.lock()) {
+                // close 是 MediaSourceEvent 的接口（PlayerProxy 里为 private）/ close is MediaSourceEvent's interface
+                static_cast<MediaSourceEvent &>(*strong_self).close(*src);
+            }
             return;
         }
         if (op(*rtsp)) {

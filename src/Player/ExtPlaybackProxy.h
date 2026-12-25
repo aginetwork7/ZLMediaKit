@@ -53,6 +53,10 @@ public:
     uint64_t originMS() const { return _window.origin_ms; }
     uint64_t beginMS() const { return _window.begin_ms; }
     uint64_t endMS() const { return _window.end_ms; }
+    // 一个 RTSP 控制等回复的时间（拉流选项 Client::kTimeoutMS，不设时 10 秒），和 RtspPlayer::extStartTimer 一致
+    // How long one RTSP control waits for its answer (the pull option Client::kTimeoutMS, 10 s if unset), as
+    // RtspPlayer::extStartTimer
+    uint32_t controlTimeoutMS() const;
 
 private:
     bool seekTo(MediaSource &sender, uint32_t stamp) override;
@@ -66,7 +70,10 @@ private:
     // touched on that thread). op returns whether a control was really sent; once one has been, a disconnect no
     // longer re-pulls: a re-pull would start over at the registered begin, away from the puller's position, so the
     // pull ends instead
-    void forward(const char *what, std::function<bool(RtspPlayer &player)> op);
+    // must_deliver：源不在播放（正在重连）时这个控制送不到，就结束拉流（打码流随之关闭）
+    // must_deliver: when the source is not playing (reconnecting) and the control cannot be delivered, end the pull (the
+    // masked stream closes with it)
+    void forward(MediaSource &sender, const char *what, bool must_deliver, std::function<bool(RtspPlayer &player)> op);
 
 private:
     std::string _key;

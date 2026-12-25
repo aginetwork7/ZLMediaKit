@@ -289,6 +289,10 @@ private:
     //rtsp info
     std::string _session_id;
     uint32_t _cseq_send = 1;
+    // 最近一次信令保活的 CSeq（0 表示没有在等的）：它的回复不会被当成正在等的请求（如外接回放的 seek）的回复
+    // CSeq of the last command keepalive (0: none awaited): its answer is never taken as the answer of the request
+    // awaited (e.g. an external playback seek)
+    uint32_t _keepalive_cseq = 0;
     std::string _content_base;
     std::string _control_url;
 protected:   

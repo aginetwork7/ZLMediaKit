@@ -479,10 +479,11 @@ extern const std::string kPlayWaitSec;
 // Timeout (ms) for edge-mask's answers (OPEN_ACK, SPEED_ACK); it fails closed: PLAY / a speed change is answered 503
 // (see MaskProto::refusalStatus)
 extern const std::string kOpenTimeoutMS;
-// 外接回放 seek 后源确认新位置的超时（毫秒），超时关闭打码流。不能短于拉流代理的 RTSP 控制超时（Client::kTimeoutMS，
-// 默认 10 秒），seek 还可能排在一个在途的控制后面
-// Timeout (ms) for an external playback source to confirm a seek, then the masked stream closes. Not shorter than the
-// pull proxy's RTSP control timeout (Client::kTimeoutMS, 10 s by default); the seek may queue behind a control in flight
+// 外接回放 seek 后源确认新位置的超时（毫秒），超时关闭打码流。实际用的不短于拉流代理 RTSP 控制超时（Client::kTimeoutMS，
+// 默认 10 秒）的两倍再加 5 秒：seek 可能排在一个在途的控制后面
+// Timeout (ms) for an external playback source to confirm a seek, then the masked stream closes. The one used is never
+// shorter than twice the pull proxy's RTSP control timeout (Client::kTimeoutMS, 10 s by default) plus 5 s: the seek
+// may queue behind a control in flight
 extern const std::string kExtSeekTimeoutMS;
 // 已送帧但没有任何输出的最长时间（毫秒），超过按失败关闭 / Max time without output while frames are sent (ms)
 extern const std::string kStallTimeoutMS;

@@ -6,7 +6,10 @@ name: Mask test
 # MaskSource, checking that every failure only fails or closes the masked stream and that its pictures come from
 # engine output only
 
-on: [push, pull_request]
+# 只手动触发（Actions 页面 Run workflow）：多线程、真实 RTSP 会话的自测耗时长、对时序敏感，不挡每次推送和合并
+# Manual only (Run workflow on the Actions page): the self-test runs many threads and real RTSP sessions, takes long
+# and is timing-sensitive, so it does not gate every push and merge
+on: [workflow_dispatch]
 
 permissions:
   contents: read

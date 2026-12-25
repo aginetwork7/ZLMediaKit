@@ -2616,10 +2616,24 @@ void testReplayAppGuard(const EventPoller::Ptr &poller) {
 }
 #endif
 
+
+// 每个测试开始时打一行，失败时能看出是哪个测试 / One line as each test starts, so a failure shows which test it was in
+#define RUN_TEST(call)                                                                                                 \
+    do {                                                                                                               \
+        std::fprintf(stderr, "== %s\n", #call);                                                                        \
+        call;                                                                                                          \
+    } while (0)
+
 int main() {
     // 对端断开后再写不能让进程退出 / Writing after the peer closed must not kill the process
     signal(SIGPIPE, SIG_IGN);
     Logger::Instance().add(std::make_shared<ConsoleChannel>("ConsoleChannel", LError));
+    // 日志交给单独的写线程，和 MediaServer 一样：不设 writer 时各线程直接写 Logger，它的“上一条日志”（重复日志过滤）
+    // 没有加锁，多线程同时写会破坏堆，CI 上偶发的 `malloc(): unaligned tcache chunk detected` 就是这么来的
+    // Logs go through their own writer thread, as in MediaServer: without a writer every thread writes the Logger
+    // directly, and its unlocked "last log" (repeat filtering) gets corrupted by concurrent writes, which corrupted the
+    // heap (the occasional `malloc(): unaligned tcache chunk detected` on CI)
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 打码流在测试期间不会因为没人 PLAY 被回收 / Masked streams are not reclaimed for lack of PLAY during the test
     setConfig(Mask::kPlayWaitSec, "60");
     setConfig(Mask::kOpenTimeoutMS, "2000");
@@ -2627,26 +2641,26 @@ int main() {
     setConfig(Mask::kSocketPath, path);
     auto poller = EventPollerPool::Instance().getPoller();
 
-    testParse();
-    testProtocol();
-    testRefusalStatus();
-    testExtPlaybackWindow();
-    testExtPlaybackControl();
-    testReplaySessionNpt();
-    testRtspMuxerNtp();
-    testClient(poller, path);
-    testMediaSinkAudio();
-    testMaskSource(poller, path);
-    testLiveBacklog(poller, path);
-    testMaskedPlayback(poller, path);
-    testReplayGap(poller, path);
-    testRtspSession(path);
-    testRtspAppUsers(path);
-    testNoRedirect(poller);
-    testExtPlaybackRtsp(poller);
-    testMaskedExtPlayback(poller, path);
+    RUN_TEST(testParse());
+    RUN_TEST(testProtocol());
+    RUN_TEST(testRefusalStatus());
+    RUN_TEST(testExtPlaybackWindow());
+    RUN_TEST(testExtPlaybackControl());
+    RUN_TEST(testReplaySessionNpt());
+    RUN_TEST(testRtspMuxerNtp());
+    RUN_TEST(testClient(poller, path));
+    RUN_TEST(testMediaSinkAudio());
+    RUN_TEST(testMaskSource(poller, path));
+    RUN_TEST(testLiveBacklog(poller, path));
+    RUN_TEST(testMaskedPlayback(poller, path));
+    RUN_TEST(testReplayGap(poller, path));
+    RUN_TEST(testRtspSession(path));
+    RUN_TEST(testRtspAppUsers(path));
+    RUN_TEST(testNoRedirect(poller));
+    RUN_TEST(testExtPlaybackRtsp(poller));
+    RUN_TEST(testMaskedExtPlayback(poller, path));
 #ifdef ENABLE_MP4
-    testReplayAppGuard(poller);
+    RUN_TEST(testReplayAppGuard(poller));
 #endif
 
     // 结果打完就直接退出，不走静态析构：ZLToolKit 的 poller / 线程池线程这时还在跑，和静态对象的析构竞争，CI 上偶发

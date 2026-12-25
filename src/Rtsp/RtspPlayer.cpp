@@ -51,6 +51,7 @@ void RtspPlayer::sendTeardown() {
 }
 
 void RtspPlayer::teardown() {
+    _playing = false;
     sendTeardown();
     _warned_unknown_pt = false;
     _warned_unknown_interleaved = false;
@@ -576,7 +577,7 @@ void RtspPlayer::extSend(const ExtPlaybackControl::Request &req) {
 void RtspPlayer::extStartTimer() {
     auto timeout_ms = (*this)[Client::kTimeoutMS].as<int>();
     if (timeout_ms <= 0) {
-        timeout_ms = 10 * 1000;
+        timeout_ms = kExtControlTimeoutMS;
     }
     weak_ptr<RtspPlayer> weak_self = static_pointer_cast<RtspPlayer>(shared_from_this());
     _ext_reply_timer = std::make_shared<Timer>(timeout_ms / 1000.0f, [weak_self]() {
@@ -1142,6 +1143,7 @@ void RtspPlayer::onPlayResult_l(const SockException &ex, bool handshake_done) {
     }
 
     WarnL << ex.getErrCode() << " " << ex.what();
+    _playing = !ex;
     if (!handshake_done) {
         // 开始播放阶段  [AUTO-TRANSLATED:7ef385fc]
         // Start playback stage

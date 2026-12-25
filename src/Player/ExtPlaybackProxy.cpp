@@ -77,12 +77,15 @@ uint32_t ExtPlaybackProxy::controlTimeoutMS() const {
     auto &opts = static_cast<const toolkit::mINI &>(*this);
     auto it = opts.find(Client::kTimeoutMS);
     auto timeout_ms = it == opts.end() ? 0 : it->second.as<int>();
-    return timeout_ms > 0 ? timeout_ms : 10 * 1000;
+    return timeout_ms > 0 ? timeout_ms : kExtControlTimeoutMS;
 }
 
 shared_ptr<RtspPlayer> ExtPlaybackProxy::rtspPlayer() const {
+    // 断开后等重连期间 delegate 还是旧的、已断开的播放器，新播放器握手期间也还不能发控制：都按"源不在播放"处理
+    // While waiting to reconnect the delegate is still the old, disconnected player, and a new player cannot take
+    // controls during its handshake either: both count as "the source is not playing"
     auto rtsp = dynamic_pointer_cast<RtspPlayer>(getDelegate());
-    return rtsp && rtsp->isExtPlayback() ? rtsp : nullptr;
+    return rtsp && rtsp->isExtPlayback() && rtsp->isPlaying() ? rtsp : nullptr;
 }
 
 // seek / 暂停 / 倍速在会话线程上被调用，转到代理的 poller 上执行；结果由源确认（seek）或失败时结束拉流（见 RtspPlayer）

@@ -1965,7 +1965,24 @@ void testNoRedirect(const EventPoller::Ptr &poller) {
 void testMaskedExtPlayback(const EventPoller::Ptr &poller, const string &path) {
     auto session = make_shared<DummySession>(Socket::createSocket(poller));
     setConfig(Mask::kExtSeekTimeoutMS, "1000"); // 代理超时 500 毫秒时实际按 6 秒 / 6 s in effect with a 500 ms proxy timeout
-    FakeEngine engine(path, echoMasked);
+    // 源确认 seek 用的时间（约 2.5 秒）超过卡住超时（2 秒）：确认后开始送帧才算卡住，不会因为等确认被关掉
+    // The source takes longer to confirm the seek (about 2.5 s) than the stall timeout (2 s): the stall clock starts
+    // when sending resumes, so waiting for the confirmation does not close the stream
+    setConfig(Mask::kStallTimeoutMS, "2000");
+    // 引擎处理一个新 epoch 的第一帧要 1.5 秒（像真机上 seek 后的首帧延迟）；卡住检查每秒一次，一定落在这段里
+    // The engine takes 1.5 s for the first frame of a new epoch (like the first frame after a seek on a device); the
+    // stall check runs every second, so it always lands in that window
+    auto last_epoch = make_shared<uint32_t>(0);
+    FakeEngine engine(path, [last_epoch](int fd, const MaskProto::Message &msg) {
+        if (msg.type == MaskProto::kFrame) {
+            auto epoch = frameEpoch(msg);
+            if (epoch != *last_epoch) {
+                *last_epoch = epoch;
+                sleepMS(1500);
+            }
+        }
+        return echoMasked(fd, msg);
+    });
     // 外接回放代理只用来登记窗口和超时（拉流本身失败也无妨）；打码流的源是同名的测试源
     // The ext playback proxy only registers the window and timeout (its own pull failing is fine); the masked
     // stream's source is a test source of the same name
@@ -2016,11 +2033,14 @@ void testMaskedExtPlayback(const EventPoller::Ptr &poller, const string &path) {
         sleepMS(500);
         CHECK_TRUE(engine.count(MaskProto::kFrame) == frames);
         CHECK_TRUE(out.takeDts().empty());
+        sleepMS(1100);
         const uint64_t position_ms = 1700000000ull * 1000 + 60000;
         NoticeCenter::Instance().emitEvent(ExtPlaybackProxy::kBroadcastExtPlaybackPositioned, key, position_ms);
+        auto closes_before = engine.count(MaskProto::kClose);
         CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFrame) > frames + 3; }, 3000));
-        sleepMS(500);
-        auto dts = out.takeDts();
+        sleepMS(2500); // 首帧的 1.5 秒加卡住检查的间隔 / the first frame's 1.5 s plus the stall check interval
+        CHECK_TRUE(engine.count(MaskProto::kClose) == closes_before);
+        auto dts = out.takeDts(); // 确认之后的全部输出 / every output since the confirmation
         CHECK_TRUE(!dts.empty());
         if (!dts.empty()) {
             auto first = *std::min_element(dts.begin(), dts.end());
@@ -2040,6 +2060,7 @@ void testMaskedExtPlayback(const EventPoller::Ptr &poller, const string &path) {
     }
     masked = nullptr;
     setConfig(Mask::kExtSeekTimeoutMS, "25000");
+    setConfig(Mask::kStallTimeoutMS, "10000");
     proxy->getPoller()->sync([&]() { proxy = nullptr; });
 }
 
@@ -2422,8 +2443,10 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         opts["ext_playback_range"] = "npt";
         auto played = make_shared<atomic<bool>>(false);
         auto closed = make_shared<atomic<bool>>(false);
+        auto connects = make_shared<atomic<int>>(0);
         proxy->setPlayCallbackOnce([played](const SockException &ex) { *played = !ex; });
         proxy->setOnClose([closed](const SockException &) { *closed = true; });
+        proxy->setOnConnect([connects](const TranslationInfo &) { ++*connects; });
         static int tag;
         auto positioned_at = make_shared<atomic<uint64_t>>(0);
         NoticeCenter::Instance().addListener(&tag, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned,
@@ -2449,8 +2472,9 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         sleepMS(300);
         CHECK_TRUE(event.speed(*sender, 1.0f));
         CHECK_TRUE(waitUntil([&]() { return g_ext_src.count("DESCRIBE") == 2; }, 6000));
-        CHECK_TRUE(waitUntil([&]() { return g_ext_src.count("PLAY") == 2; }, 3000));
-        sleepMS(200);
+        // 重拉成功（握手完成）之后才发 seek：握手期间的控制按送不到处理 / Seek only once the re-pull has played (its
+        // handshake done): a control during the handshake counts as undeliverable
+        CHECK_TRUE(waitUntil([&]() { return connects->load() == 2; }, 3000));
         CHECK_TRUE(!closed->load());
 
         CHECK_TRUE(event.seekTo(*sender, 10000));
@@ -2460,6 +2484,38 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         sleepMS(3000);
         CHECK_TRUE(g_ext_src.count("DESCRIBE") == 2);
         NoticeCenter::Instance().delListener(&tag);
+        proxy->getPoller()->sync([&]() { proxy = nullptr; });
+    }
+    {
+        // 断开后等重连期间改倍速：控制送不到（旧播放器已断开），立即结束拉流且不再重拉
+        // A speed change while waiting to reconnect: the control cannot be delivered (the old player is
+        // disconnected), so the pull ends at once and never re-pulls
+        g_ext_src.reset();
+        MediaTuple tuple { DEFAULT_VHOST, "ext", "proxy_reconnect", "" };
+        auto proxy = make_shared<ExtPlaybackProxy>(tuple, ProtocolOption(), 3);
+        auto &opts = static_cast<mINI &>(*proxy);
+        opts[Client::kRtpType] = Rtsp::RTP_TCP;
+        opts[Client::kTimeoutMS] = 800;
+        opts[Client::kMediaTimeoutMS] = 60000;
+        opts[Client::kBeatIntervalMS] = 60000;
+        opts["ext_playback_begin"] = 1700000000;
+        opts["ext_playback_end"] = 1700003600;
+        opts["ext_playback_range"] = "npt";
+        auto played = make_shared<atomic<bool>>(false);
+        auto closed = make_shared<atomic<bool>>(false);
+        proxy->setPlayCallbackOnce([played](const SockException &ex) { *played = !ex; });
+        proxy->setOnClose([closed](const SockException &) { *closed = true; });
+        proxy->getPoller()->sync([&]() { proxy->play(url); });
+        CHECK_TRUE(waitUntil([&]() { return played->load(); }, 3000));
+        auto sender = make_shared<RtspMediaSource>(MediaTuple { DEFAULT_VHOST, "ext", "proxy_reconnect_sender", "" });
+        auto &event = static_cast<MediaSourceEvent &>(*proxy);
+        g_ext_src.drop = true;
+        sleepMS(400); // 断开已被发现，重连要等 2 秒 / The disconnect is seen; reconnecting waits 2 s
+        CHECK_TRUE(event.speed(*sender, 2.0f));
+        CHECK_TRUE(waitUntil([&]() { return closed->load(); }, 1000));
+        sleepMS(3000);
+        CHECK_TRUE(g_ext_src.count("DESCRIBE") == 1);
+        CHECK_TRUE(g_ext_src.controls().empty());
         proxy->getPoller()->sync([&]() { proxy = nullptr; });
     }
     server = nullptr;

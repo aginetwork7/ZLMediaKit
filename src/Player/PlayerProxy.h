@@ -142,7 +142,11 @@ public:
 
 protected:
     // 之后断开时不再重拉（直接回调关闭）/ No re-pull after a later disconnect (the close callback runs instead)
-    void disableRetry() { _retry_count = 0; }
+    // 不再重拉：已经排上的重拉也取消 / No more re-pulls: one already scheduled is cancelled too
+    void disableRetry() {
+        _retry_count = 0;
+        _timer.reset();
+    }
 
 private:
     // MediaSourceEvent override

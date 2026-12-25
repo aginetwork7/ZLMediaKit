@@ -747,7 +747,8 @@ bool MaskSource::passInputGates(uint64_t dts, bool key_frame) {
 }
 
 void MaskSource::onMergedVideo(uint64_t dts, uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
-    if (!passInputGates(dts, key_frame)) {
+    // 关闭后（_client 已置空）还在路上的帧直接丢掉 / Frames still on their way after a close (_client gone) are dropped
+    if (_state != State::kActive || !_client || !passInputGates(dts, key_frame)) {
         return;
     }
     // 限的是发往引擎、还没写进 socket 的消息数，每帧一条消息 / The limit counts messages to the engine not yet written
@@ -758,6 +759,10 @@ void MaskSource::onMergedVideo(uint64_t dts, uint64_t pts, const Buffer::Ptr &bu
         // Replays never drop frames (generated downloads must be complete): pause reading the replay when the
         // backlog exceeds the threshold, resume when the engine send buffer drains
         sendToEngine(pts, buffer, key_frame);
+        // 送帧的回调链可能已经关闭了打码流 / The send's callbacks may have closed the masked stream already
+        if (!_client) {
+            return;
+        }
         if (!_backpressure && _client->pendingMessages() > max_pending) {
             setBackpressure(true);
         }

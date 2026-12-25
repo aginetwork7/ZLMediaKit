@@ -110,9 +110,16 @@ void MaskEngineClient::open(const string &socket_path, const Json::Value &reques
         if (!strong_self) {
             return false;
         }
-        if (strong_self->_on_drain && !strong_self->_closed) {
-            strong_self->_on_drain();
-        }
+        // 排空可能就发生在 send() 里：回调异步投递，不在调用方（MaskSource 送帧）的栈里重入它（恢复回放读取可能同步
+        // 送来新帧、甚至关闭打码流）
+        // The drain may happen inside send(): the callback is posted, never re-entering the caller (MaskSource sending
+        // a frame) on its stack (resuming the replay may deliver frames synchronously, or even close the masked stream)
+        strong_self->_poller->async([weak_self]() {
+            auto strong_self = weak_self.lock();
+            if (strong_self && strong_self->_on_drain && !strong_self->_closed) {
+                strong_self->_on_drain();
+            }
+        }, false);
         return true;
     });
     _open_timer = _poller->doDelayTask(timeout_ms, [weak_self]() {

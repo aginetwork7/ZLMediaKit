@@ -27,6 +27,11 @@ namespace mediakit {
 
 // 实现了rtsp播放器协议部分的功能，及数据接收功能  [AUTO-TRANSLATED:c1ed5c0f]
 // Implemented the rtsp player protocol part functionality, and data receiving functionality
+// 外接回放一个 RTSP 控制等回复的缺省时间（拉流选项 Client::kTimeoutMS 没设时），RtspPlayer 和 ExtPlaybackProxy 共用
+// Default time one external playback RTSP control waits for its answer (when the pull option Client::kTimeoutMS is
+// unset), shared by RtspPlayer and ExtPlaybackProxy
+static constexpr int kExtControlTimeoutMS = 10 * 1000;
+
 // 外接回放的时间窗口（addStreamProxy 的 ext_playback_* 参数，Unix 秒换成毫秒），ExtPlaybackProxy 和 RtspPlayer 共用
 // The time window of an external playback (addStreamProxy's ext_playback_* options, Unix seconds to ms), shared by
 // ExtPlaybackProxy and RtspPlayer
@@ -147,6 +152,9 @@ public:
     void extSeekTo(uint32_t pos_ms);
     uint32_t getExtPositionMS() const;
     bool isExtPaused() const { return _ext.paused(); }
+    // 正在播放（握手成功之后、断开之前）：只有这时控制才送得到源 / Playing (after the handshake succeeded, before a
+    // disconnect): only then does a control reach the source
+    bool isPlaying() const { return _playing; }
     // 外接回放改成这个倍速是否真的要发控制 / Whether changing an external playback to this speed sends a control
     bool isExtSpeedChange(float speed) const { return _ext.changesSpeed(speed); }
 
@@ -294,6 +302,7 @@ private:
     // CSeqs of the command keepalives not answered yet: their answers are never taken as the answer of the request
     // awaited (e.g. an external playback seek)
     std::set<uint32_t> _keepalive_cseqs;
+    bool _playing = false; // 见 isPlaying / see isPlaying
     std::string _content_base;
     std::string _control_url;
 protected:   

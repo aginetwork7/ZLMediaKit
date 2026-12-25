@@ -1956,6 +1956,86 @@ void testNoRedirect(const EventPoller::Ptr &poller) {
     CHECK_TRUE(followed.second > 0);
 }
 
+// 打码流一侧的外接回放：seek 后源确认新位置前的帧不送引擎、也不输出；确认后从新位置继续，输出的绝对时间对齐到确认的位置；
+// 一直不确认就关闭打码流（不早于代理控制超时的两倍加 5 秒）
+// The masked side of an external playback: after a seek, frames before the source confirms the position neither reach
+// the engine nor the output; once confirmed it goes on from there with the output's absolute time aligned to the
+// confirmed position; a seek never confirmed closes the masked stream (not before twice the proxy's control timeout
+// plus 5 s)
+void testMaskedExtPlayback(const EventPoller::Ptr &poller, const string &path) {
+    auto session = make_shared<DummySession>(Socket::createSocket(poller));
+    setConfig(Mask::kExtSeekTimeoutMS, "1000"); // 代理超时 500 毫秒时实际按 6 秒 / 6 s in effect with a 500 ms proxy timeout
+    FakeEngine engine(path, echoMasked);
+    // 外接回放代理只用来登记窗口和超时（拉流本身失败也无妨）；打码流的源是同名的测试源
+    // The ext playback proxy only registers the window and timeout (its own pull failing is fine); the masked
+    // stream's source is a test source of the same name
+    MediaTuple tuple { DEFAULT_VHOST, "ext", "mask_ext", "" };
+    auto proxy = make_shared<ExtPlaybackProxy>(tuple, ProtocolOption(), 0);
+    auto &opts = static_cast<mINI &>(*proxy);
+    opts[Client::kTimeoutMS] = 500;
+    opts["ext_playback_begin"] = 1700000000;
+    opts["ext_playback_end"] = 1700003600;
+    proxy->getPoller()->sync([&]() { proxy->play("rtsp://127.0.0.1:1/none"); });
+    CHECK_TRUE(ExtPlaybackProxy::find(tuple.shortUrl()) != nullptr);
+
+    TestSource source("ext", "mask_ext", true);
+    CHECK_TRUE(waitUntil([&]() { return source.find() != nullptr; }, 5000));
+    auto masked = findMasked(source, session);
+    CHECK_TRUE(masked != nullptr);
+    if (!masked) {
+        proxy->getPoller()->sync([&]() { proxy = nullptr; });
+        return;
+    }
+    CHECK_TRUE(MaskSource::isExtPlayback(*masked));
+    {
+        OutputWatcher out(masked, poller);
+        CHECK_TRUE(acquire(masked, poller)->ok);
+        CHECK_TRUE(waitUntil([&]() { return out.masked() >= 5; }, 5000));
+
+        // seek：源收到 seek，新 epoch 的 FLUSH；源确认前没有帧进引擎，也没有输出
+        // seek: the source gets it, FLUSH of a new epoch; nothing reaches the engine or the output before the source
+        // confirms
+        CHECK_TRUE(masked->seekTo(60000));
+        CHECK_TRUE(source.events->position >= 60000);
+        CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFlush) == 1; }, 2000));
+        sleepMS(300);
+        auto frames = engine.count(MaskProto::kFrame);
+        out.takeDts();
+        sleepMS(600);
+        CHECK_TRUE(engine.count(MaskProto::kFrame) == frames);
+        CHECK_TRUE(out.takeDts().empty());
+
+        // 源确认：从新位置的关键帧继续，输出第一帧的绝对时间就是确认的位置
+        // Confirmed: it goes on from a keyframe of the new position, and the first output picture's absolute time is
+        // the confirmed position
+        const string key = tuple.shortUrl();
+        const uint64_t position_ms = 1700000000ull * 1000 + 60000;
+        NoticeCenter::Instance().emitEvent(ExtPlaybackProxy::kBroadcastExtPlaybackPositioned, key, position_ms);
+        CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFrame) > frames + 3; }, 3000));
+        sleepMS(500);
+        auto dts = out.takeDts();
+        CHECK_TRUE(!dts.empty());
+        if (!dts.empty()) {
+            auto first = *std::min_element(dts.begin(), dts.end());
+            auto base = masked->getMuxer()->getRtpExtTimeBaseMS();
+            CHECK_TRUE(base + first == position_ms);
+        }
+        CHECK_TRUE(out.raw() == 0);
+
+        // 再 seek、源一直不确认：按代理超时推出的时间（6 秒）关闭，不按配置的 1 秒
+        // Another seek the source never confirms: closed after the time derived from the proxy timeout (6 s), not the
+        // configured 1 s
+        auto closes = engine.count(MaskProto::kClose);
+        CHECK_TRUE(masked->seekTo(120000));
+        sleepMS(4000);
+        CHECK_TRUE(engine.count(MaskProto::kClose) == closes);
+        CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kClose) > closes; }, 4000));
+    }
+    masked = nullptr;
+    setConfig(Mask::kExtSeekTimeoutMS, "25000");
+    proxy->getPoller()->sync([&]() { proxy = nullptr; });
+}
+
 // 外接回放源（假的 RTSP 回放服务器）：记下每个请求；PLAY / PAUSE 按脚本回复（可延迟、可不回），保活立即回 200，
 // 开始播放后每 40 毫秒发一个 RTP 包（让拉流端按心跳发保活）
 // A fake external playback source (an RTSP playback server): every request is noted; PLAY / PAUSE are answered as
@@ -2415,6 +2495,7 @@ int main() {
     testRtspAppUsers(path);
     testNoRedirect(poller);
     testExtPlaybackRtsp(poller);
+    testMaskedExtPlayback(poller, path);
 #ifdef ENABLE_MP4
     testReplayAppGuard(poller);
 #endif

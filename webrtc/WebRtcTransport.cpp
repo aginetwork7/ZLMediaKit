@@ -297,6 +297,37 @@ void WebRtcTransport::onCreate() {
     _ice_agent->initialize();
 }
 
+// URL 参数 dtls_cert 和它目前唯一认的值（D25）。按设计，box 的 WHIP 只在自己的 pion-dtls 打开 ML-DSA 时带，
+// 带了标志握手失败时不带标志重试；不带就和以前一样用传统证书。
+// The dtls_cert URL argument and its only value so far (D25). By design box's WHIP sends it only when its
+// pion-dtls has ML-DSA on and retries without it when the handshake fails.
+static constexpr char kDtlsCertArg[] = "dtls_cert";
+static constexpr char kDtlsCertMldsa87[] = "mldsa87";
+
+void WebRtcTransport::setDtlsCert(const std::string &dtls_cert) {
+    _dtls_cert = dtls_cert;
+    if (dtls_cert.empty()) {
+        return;
+    }
+    if (dtls_cert != kDtlsCertMldsa87) {
+        WarnL << getIdentifier() << " unknown dtls_cert=" << dtls_cert << ", using the classic DTLS certificate";
+        return;
+    }
+    if (_answer_sdp) {
+        // answer 里的指纹已经发出去了，再换证书就对不上；setWebRtcArgs 总在 getAnswerSdp 之前调，走不到这里
+        WarnL << getIdentifier() << " dtls_cert=" << dtls_cert << " arrived after the answer, keeping the classic DTLS certificate";
+        return;
+    }
+    // onCreate 里建的 DtlsTransport 还没 Run、指纹还没进 answer，直接换成用 ML-DSA-87 上下文的那个
+    // The DtlsTransport built in onCreate has not run and its fingerprint is not in an answer yet: replace it
+    _dtls_transport = std::make_shared<RTC::DtlsTransport>(_poller, this, true);
+    if (_dtls_transport->UsesMldsa87()) {
+        InfoL << getIdentifier() << " dtls_cert=" << dtls_cert << ": using the ML-DSA-87 DTLS certificate";
+    } else {
+        WarnL << getIdentifier() << " dtls_cert=" << dtls_cert << " but this process has no ML-DSA-87 certificate, using the classic one";
+    }
+}
+
 void WebRtcTransport::onDestory() {
 #ifdef ENABLE_SCTP
     _sctp = nullptr;
@@ -484,7 +515,14 @@ void WebRtcTransport::OnDtlsTransportConnecting(const RTC::DtlsTransport *dtlsTr
 }
 
 void WebRtcTransport::OnDtlsTransportFailed(const RTC::DtlsTransport *dtlsTransport) {
-    InfoL << getIdentifier();
+    // 排查用：一行里能看出这个会话带没带标志、实际用的哪张证书、失败原因。带了标志而对方不认 ML-DSA 时，
+    // 原因是 no suitable signature algorithm（对方 ClientHello 的 signature_algorithms 里没有 ML-DSA）。
+    // For troubleshooting: the flag, the certificate actually used and the reason, in one line.
+    auto &reason = dtlsTransport->GetFailureReason();
+    bool mldsa87 = dtlsTransport->UsesMldsa87();
+    WarnL << getIdentifier() << " DTLS handshake failed, dtls_cert=" << (_dtls_cert.empty() ? "(none)" : _dtls_cert)
+          << ", certificate " << (mldsa87 ? "ML-DSA-87" : "classic") << ", reason: " << (reason.empty() ? "unknown" : reason)
+          << (mldsa87 ? "; a peer that cannot use ML-DSA-87 should retry without dtls_cert=mldsa87" : "");
     onShutdown(SockException(Err_shutdown, "dtls transport failed"));
 }
 
@@ -2036,6 +2074,8 @@ static void setWebRtcArgs(const WebRtcArgs &args, const string &type, WebRtcInte
             rtc.setLocalIp(std::move(local_ip));
         }
     }
+
+    rtc.setDtlsCert(args[kDtlsCertArg]);
 
     auto preferred_tcp = args["preferred_tcp"];
     if (!preferred_tcp.empty()) {

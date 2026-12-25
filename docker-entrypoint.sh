@@ -24,9 +24,9 @@ case "$media_config_type" in
     : "${MEDIA_SERVER_ID:?MEDIA_SERVER_ID is required when MEDIA_CONFIG_TYPE=sfu}"
     # 镜像自带的 default.pem 私钥是公开的（和上游 ZLMediaKit 仓库同一个文件）。SFU 不开任何 TLS 端口
     # （config.sfu.ini 的三个 sslport 和 [rtc] signalingSslPort 都是 0），证书只会被 WebRTC 拿去当 DTLS 证书，而 DTLS 只靠 SDP 指纹认证，
-    # 不需要 CA 签发。所以 -s 给一个空目录：ZLM 一张证书都加载不到，第一次建 WebRTC 会话时
-    # DtlsTransport 自己生成 P-256 自签证书，每个进程一把新私钥。不能只是不传 -s：-s 的默认值就是
-    # exeDir()/default.pem（server/main.cpp）。之后第一次建会话时 ZLM 会打一条
+    # 不需要 CA 签发。所以 -s 给一个空目录：ZLM 一张证书都加载不到，启动时 DtlsTransport 自己生成
+    # P-256 自签证书（另有一张 ML-DSA-87 的，给 URL 带 dtls_cert=mldsa87 的会话用），每个进程一套新私钥。
+    # 不能只是不传 -s：-s 的默认值就是 exeDir()/default.pem（server/main.cpp）。启动时 ZLM 会打一条
     # "Server with ssl must have certification and key"，那是它查 HTTPS 证书没查到，可以忽略。
     # 以后 SFU 要开 HTTPS（sslport 不为 0）时，要另外给证书。
     ssl_path=/opt/media/sfu-no-cert

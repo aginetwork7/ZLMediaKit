@@ -232,6 +232,19 @@ jobs:
             exit 1
           fi
 
+      # D25：SFU 启动时生成两张 DTLS 证书（传统 / ML-DSA-87，按会话用 dtls_cert=mldsa87 选）。
+      # ML-DSA 证书只能用在 DTLS 1.3 上，OpenSSL 4.1 才有 DTLS 1.3，所以 3.5 那一档要看到落回传统的那条日志。
+      # 两张证书都在 HTTP API 启动之前生成（server/main.cpp），上一步已经等到 API 启动。
+      - name: SFU 启动时生成 DTLS 证书
+        run: |
+          set -eux
+          docker logs zlm-verify-sfu-${{ matrix.name }} > sfu-certs.log 2>&1
+          grep -q "DTLS certificate ready: classic" sfu-certs.log
+          case "${{ matrix.openssl_version }}" in
+            4.*) grep -q "DTLS certificate ready: ML-DSA-87" sfu-certs.log ;;
+            *) grep -q "No ML-DSA-87 DTLS certificate" sfu-certs.log ;;
+          esac
+
       - name: 收集容器日志
         if: always()
         run: |

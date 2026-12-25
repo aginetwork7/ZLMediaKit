@@ -100,6 +100,7 @@ static int getMaxTrackSize(const std::string &url) {
 }
 
 void PlayerProxy::play(const string &strUrlTmp) {
+    _pull_ended = false;
     _option.max_track = getMaxTrackSize(strUrlTmp);
     weak_ptr<PlayerProxy> weakSelf = shared_from_this();
     std::shared_ptr<int> piFailedCnt(new int(0)); // 连续播放失败次数
@@ -141,7 +142,7 @@ void PlayerProxy::play(const string &strUrlTmp) {
         } else {
             // 达到了最大重试次数，回调关闭  [AUTO-TRANSLATED:610f31f3]
             // Reached the maximum number of retries, callback to close
-            strongSelf->_on_close(err);
+            strongSelf->closeOnce(err);
         }
     });
     setOnShutdown([weakSelf, strUrlTmp, piFailedCnt](const SockException &err) {
@@ -192,7 +193,7 @@ void PlayerProxy::play(const string &strUrlTmp) {
         } else {
             // 达到了最大重试次数，回调关闭  [AUTO-TRANSLATED:610f31f3]
             // Reached the maximum number of retries, callback to close
-            strongSelf->_on_close(err);
+            strongSelf->closeOnce(err);
         }
     });
     try {
@@ -270,23 +271,30 @@ bool PlayerProxy::close(MediaSource &sender) {
     _muxer = nullptr;
     setMediaSource(nullptr);
     teardown();
-    _on_close(SockException(Err_shutdown, "closed by user"));
+    closeOnce(SockException(Err_shutdown, "closed by user"));
     WarnL << "close media: " << sender.getUrl();
     return true;
+}
+
+void PlayerProxy::closeOnce(const SockException &ex) {
+    if (_pull_ended) {
+        return;
+    }
+    _pull_ended = true;
+    _on_close(ex);
 }
 
 void PlayerProxy::endPull(const SockException &ex) {
     if (_pull_ended) {
         return;
     }
-    _pull_ended = true;
     _retry_count = 0;
     _timer.reset();
     _muxer = nullptr;
     setMediaSource(nullptr);
     teardown();
     WarnL << "end pull " << _pull_url << ": " << ex.what();
-    _on_close(ex);
+    closeOnce(ex);
 }
 
 int PlayerProxy::totalReaderCount() {

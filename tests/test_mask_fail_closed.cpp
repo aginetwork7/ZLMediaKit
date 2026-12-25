@@ -2444,8 +2444,12 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         auto played = make_shared<atomic<bool>>(false);
         auto closed = make_shared<atomic<bool>>(false);
         auto connects = make_shared<atomic<int>>(0);
+        auto close_calls = make_shared<atomic<int>>(0);
         proxy->setPlayCallbackOnce([played](const SockException &ex) { *played = !ex; });
-        proxy->setOnClose([closed](const SockException &) { *closed = true; });
+        proxy->setOnClose([closed, close_calls](const SockException &) {
+            *closed = true;
+            ++*close_calls;
+        });
         proxy->setOnConnect([connects](const TranslationInfo &) { ++*connects; });
         static int tag;
         auto positioned_at = make_shared<atomic<uint64_t>>(0);
@@ -2481,7 +2485,12 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         CHECK_TRUE(waitUntil([&]() { return positioned_at->load() == 1700000000ull * 1000 + 10000; }, 3000));
         g_ext_src.drop = true;
         CHECK_TRUE(waitUntil([&]() { return closed->load(); }, 3000));
+        // 断开后已经关闭（重试已关）：之后的控制不会再关一次 / Closed by the disconnect (retry off): a later control does
+        // not close it again
+        CHECK_TRUE(event.speed(*sender, 2.0f));
+        CHECK_TRUE(event.pause(*sender, true));
         sleepMS(3000);
+        CHECK_TRUE(close_calls->load() == 1);
         CHECK_TRUE(g_ext_src.count("DESCRIBE") == 2);
         NoticeCenter::Instance().delListener(&tag);
         proxy->getPoller()->sync([&]() { proxy = nullptr; });

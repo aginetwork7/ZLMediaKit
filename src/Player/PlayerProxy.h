@@ -148,6 +148,8 @@ protected:
     // End the pull: no more re-pulls (a scheduled one is cancelled), the player stopped, the stream unregistered, and
     // the close callback run (once). Like close, but needs no stream object (it may be gone with the disconnect)
     void endPull(const toolkit::SockException &ex);
+    // 拉流已经结束（关闭回调已执行：close、重试用完、endPull 都算）/ The pull has ended (the close callback ran:
+    // close, retries used up and endPull alike)
     bool pullEnded() const { return _pull_ended; }
 
 private:
@@ -175,7 +177,10 @@ private:
     ProtocolOption _option;
     std::string _pull_url;
     toolkit::Timer::Ptr _timer;
-    bool _pull_ended = false; // endPull 已执行（之后的调用什么也不做）/ endPull ran (later calls do nothing)
+    bool _pull_ended = false; // 关闭回调已执行，见 closeOnce / the close callback ran, see closeOnce
+    // 所有结束拉流的路径都经它回调关闭，只回调一次 / Every path that ends the pull runs the close callback through
+    // it, once only
+    void closeOnce(const toolkit::SockException &ex);
     std::function<void()> _on_disconnect;
     std::function<void(const TranslationInfo &info)> _on_connect;
     std::function<void(const toolkit::SockException &ex)> _on_close;

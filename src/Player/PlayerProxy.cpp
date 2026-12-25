@@ -275,6 +275,16 @@ bool PlayerProxy::close(MediaSource &sender) {
     return true;
 }
 
+void PlayerProxy::endPull(const SockException &ex) {
+    _retry_count = 0;
+    _timer.reset();
+    _muxer = nullptr;
+    setMediaSource(nullptr);
+    teardown();
+    WarnL << "end pull " << _pull_url << ": " << ex.what();
+    _on_close(ex);
+}
+
 int PlayerProxy::totalReaderCount() {
     return (_muxer ? _muxer->totalReaderCount() : 0) + (_media_src ? _media_src->readerCount() : 0);
 }

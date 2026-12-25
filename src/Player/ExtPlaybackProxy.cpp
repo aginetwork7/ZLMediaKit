@@ -92,7 +92,11 @@ shared_ptr<RtspPlayer> ExtPlaybackProxy::rtspPlayer() const {
 // seek / pause / speed are called on the session's thread and run on the proxy's poller; the source confirms them
 // (seek) or a failure ends the pull (see RtspPlayer)
 bool ExtPlaybackProxy::seekTo(MediaSource &sender, uint32_t stamp) {
-    if (_window.end_ms && _window.origin_ms + stamp >= _window.end_ms) {
+    // npt 只能从源地址里的起点（begin）往后定位：早于它的位置源到不了，按超出窗口拒绝
+    // npt can only position from the start in the source URL (begin) onwards: an earlier position cannot be reached,
+    // so it is refused like one past the window
+    if ((_window.end_ms && _window.origin_ms + stamp >= _window.end_ms) ||
+        (!_window.clock && _window.origin_ms + stamp < _window.begin_ms)) {
         WarnL << "ext playback seek beyond the window: " << _key << " position " << stamp;
         return false;
     }
@@ -132,9 +136,8 @@ bool ExtPlaybackProxy::speed(MediaSource &sender, float speed) {
 
 void ExtPlaybackProxy::forward(MediaSource &sender, const char *what, bool must_deliver, function<bool(RtspPlayer &player)> op) {
     weak_ptr<ExtPlaybackProxy> weak_self = static_pointer_cast<ExtPlaybackProxy>(shared_from_this());
-    weak_ptr<MediaSource> weak_src = sender.shared_from_this();
     string name = what;
-    getPoller()->async([weak_self, weak_src, name, must_deliver, op]() {
+    getPoller()->async([weak_self, name, must_deliver, op]() {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
@@ -148,11 +151,8 @@ void ExtPlaybackProxy::forward(MediaSource &sender, const char *what, bool must_
             // Reconnecting, the control cannot be delivered: speed and pause are not confirmed, so the masked stream
             // would not close by itself. End the pull (the masked stream closes with it) instead of letting them disagree
             WarnL << "ext playback " << name << " dropped, the source is not playing, ending the pull: " << strong_self->_key;
-            strong_self->disableRetry();
-            if (auto src = weak_src.lock()) {
-                // close 是 MediaSourceEvent 的接口（PlayerProxy 里为 private）/ close is MediaSourceEvent's interface
-                static_cast<MediaSourceEvent &>(*strong_self).close(*src);
-            }
+            // 源流对象可能已随断开被释放，不靠它关闭 / The source object may be gone with the disconnect: not needed
+            strong_self->endPull(SockException(Err_other, "ext playback " + name + " while the source is not playing"));
             return;
         }
         if (op(*rtsp)) {

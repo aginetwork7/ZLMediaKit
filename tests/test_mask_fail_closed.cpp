@@ -2511,11 +2511,47 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         auto &event = static_cast<MediaSourceEvent &>(*proxy);
         g_ext_src.drop = true;
         sleepMS(400); // 断开已被发现，重连要等 2 秒 / The disconnect is seen; reconnecting waits 2 s
-        CHECK_TRUE(event.speed(*sender, 2.0f));
+        {
+            // 调用方的流对象随即释放（像断开时 muxer 被重置）：结束拉流不依赖它 / The caller's stream object goes away
+            // right after (like the muxer reset on a disconnect): ending the pull does not depend on it
+            auto gone = make_shared<RtspMediaSource>(MediaTuple { DEFAULT_VHOST, "ext", "proxy_reconnect_gone", "" });
+            CHECK_TRUE(event.speed(*gone, 2.0f));
+        }
         CHECK_TRUE(waitUntil([&]() { return closed->load(); }, 1000));
         sleepMS(3000);
         CHECK_TRUE(g_ext_src.count("DESCRIBE") == 1);
         CHECK_TRUE(g_ext_src.controls().empty());
+        proxy->getPoller()->sync([&]() { proxy = nullptr; });
+    }
+    {
+        // npt 模式下时间轴起点早于 begin：早于 begin 的 seek 源到不了，拒绝且不发控制；begin 之后的照常接受
+        // npt with the timeline origin before begin: a seek before begin cannot be reached by the source and is refused
+        // without a control; one after begin is accepted as usual
+        g_ext_src.reset();
+        MediaTuple tuple { DEFAULT_VHOST, "ext", "proxy_npt_origin", "" };
+        auto proxy = make_shared<ExtPlaybackProxy>(tuple, ProtocolOption(), 0);
+        auto &opts = static_cast<mINI &>(*proxy);
+        opts[Client::kRtpType] = Rtsp::RTP_TCP;
+        opts[Client::kTimeoutMS] = 800;
+        opts[Client::kMediaTimeoutMS] = 60000;
+        opts[Client::kBeatIntervalMS] = 60000;
+        opts["ext_playback_origin"] = 1700000000;
+        opts["ext_playback_begin"] = 1700000060;
+        opts["ext_playback_end"] = 1700003600;
+        opts["ext_playback_range"] = "npt";
+        auto played = make_shared<atomic<bool>>(false);
+        proxy->setPlayCallbackOnce([played](const SockException &ex) { *played = !ex; });
+        proxy->getPoller()->sync([&]() { proxy->play(url); });
+        CHECK_TRUE(waitUntil([&]() { return played->load(); }, 3000));
+        auto sender = make_shared<RtspMediaSource>(MediaTuple { DEFAULT_VHOST, "ext", "proxy_npt_sender", "" });
+        auto &event = static_cast<MediaSourceEvent &>(*proxy);
+        CHECK_TRUE(!event.seekTo(*sender, 30000));
+        sleepMS(300);
+        CHECK_TRUE(g_ext_src.controls().empty());
+        CHECK_TRUE(event.seekTo(*sender, 90000));
+        CHECK_TRUE(waitUntil([&]() { return g_ext_src.controls().size() == 1; }, 3000));
+        auto controls = g_ext_src.controls();
+        CHECK_TRUE(!controls.empty() && controls[0].range == "npt=30.00-");
         proxy->getPoller()->sync([&]() { proxy = nullptr; });
     }
     server = nullptr;

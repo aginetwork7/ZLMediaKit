@@ -142,11 +142,12 @@ public:
 
 protected:
     // 之后断开时不再重拉（直接回调关闭）/ No re-pull after a later disconnect (the close callback runs instead)
-    // 不再重拉：已经排上的重拉也取消 / No more re-pulls: one already scheduled is cancelled too
-    void disableRetry() {
-        _retry_count = 0;
-        _timer.reset();
-    }
+    void disableRetry() { _retry_count = 0; }
+    // 结束拉流：不再重拉（已经排上的也取消）、停掉播放器、注销流，并回调关闭（只此一次）。和 close 一样，但不需要
+    // 流对象（它可能已随断开被释放）
+    // End the pull: no more re-pulls (a scheduled one is cancelled), the player stopped, the stream unregistered, and
+    // the close callback run (once). Like close, but needs no stream object (it may be gone with the disconnect)
+    void endPull(const toolkit::SockException &ex);
 
 private:
     // MediaSourceEvent override

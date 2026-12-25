@@ -661,9 +661,15 @@ bool ExtPlaybackControl::changesSpeed(float speed) const {
 }
 
 bool ExtPlaybackControl::speed(float speed, uint64_t now_ms, Request &out) {
-    if (!changesSpeed(speed)) {
-        // 已经是（或马上是）这个倍速，排队的另一个倍速撤掉 / Already (or about to be) at this speed: drop another queued one
+    if (_inflight && _current.op == Op::kSpeed && speed == _current.speed) {
+        // 改回在途的倍速：撤掉排队的另一个就行 / Back to the speed in flight: dropping the queued one is enough
         _next_speed = 0;
+        return false;
+    }
+    if (!changesSpeed(speed)) {
+        // 和排队的（或当前的）一样：什么也不动，排队的照常在回复后发出（拉流端每个 PLAY 都带当前倍速）
+        // Equal to the queued (or current) one: nothing changes, a queued speed is still sent after the answer
+        // (pullers send the current speed with every PLAY)
         return false;
     }
     if (_inflight) {

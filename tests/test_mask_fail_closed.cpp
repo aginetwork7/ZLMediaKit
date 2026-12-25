@@ -33,6 +33,7 @@ int main() {
 #include <csignal>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -755,6 +756,19 @@ void testExtPlaybackControl() {
     CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
     CHECK_TRUE(!ctl.takeNext(0, req) && ctl.effectiveSpeed() == 2.0f);
     CHECK_TRUE(!ctl.speed(2.0f, 0, req) && !ctl.inflight());
+    // 在途 2、排队 4，再要 4（拉流端每个 PLAY 都带当前倍速）：排队的不动，回复后照常发出 4
+    // 2 in flight, 4 queued, 4 again (pullers send the current speed with every PLAY): the queued 4 stays and is
+    // sent after the answer
+    CHECK_TRUE(ctl.speed(4.0f, 0, req) && req.speed == 4.0f);
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(ctl.speed(2.0f, 0, req) && req.speed == 2.0f);
+    CHECK_TRUE(!ctl.speed(4.0f, 0, req));
+    CHECK_TRUE(!ctl.speed(4.0f, 0, req));
+    CHECK_TRUE(ctl.effectiveSpeed() == 4.0f);
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(ctl.takeNext(0, req) && req.op == Op::kSpeed && req.speed == 4.0f);
+    CHECK_TRUE(ctl.onReply(true, 0) == Reply::kDone);
+    CHECK_TRUE(!ctl.takeNext(0, req) && ctl.effectiveSpeed() == 4.0f);
 
     // 排队的 seek 不被暂停顶掉：seek 先发，回复后再发暂停 / A queued seek is not replaced by a pause: the seek goes
     // first, the pause after its answer
@@ -1962,12 +1976,19 @@ int main() {
     testReplayAppGuard(poller);
 #endif
 
+    // 结果打完就直接退出，不走静态析构：ZLToolKit 的 poller / 线程池线程这时还在跑，和静态对象的析构竞争，CI 上偶发
+    // `malloc(): unaligned tcache chunk detected`（都发生在全部检查跑完之后，OK 因 stdout 缓冲没来得及输出）
+    // Exit right after the result, skipping static destruction: ZLToolKit's poller / thread pool threads still run
+    // then and race the static destructors (an occasional `malloc(): unaligned tcache chunk detected` on CI, always
+    // after every check had run; OK was lost in the stdout buffer)
     if (g_failed) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failed);
-        return 1;
+        std::fflush(stderr);
+        std::_Exit(1);
     }
     std::printf("OK\n");
-    return 0;
+    std::fflush(stdout);
+    std::_Exit(0);
 }
 
 #endif // !defined(_WIN32)

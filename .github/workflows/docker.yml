@@ -201,6 +201,39 @@ jobs:
           grep -q "CONNECTION ESTABLISHED" x25519.txt
           ! grep -qi "MLKEM" x25519.txt
 
+      # 云端 SFU 不能加载镜像自带的 default.pem（私钥公开），DTLS 证书要由 ZLM 启动后自己生成。
+      # ZLM 加载证书时会打 "Add certificate of: <CN>"（debug 级，入口脚本固定 -l 1）。
+      # 上一步 media 容器的日志里必须有这一行，证明这个级别下它看得见；SFU 容器启动完成后必须没有。
+      - name: SFU 不加载 default.pem
+        run: |
+          set -eux
+          # 先落文件再 grep：run 默认带 pipefail，grep -q 提前退出会让 docker logs 收到 SIGPIPE，管道整体判失败
+          docker logs zlm-verify-${{ matrix.name }} > media.log 2>&1
+          grep -q "Add certificate of: default.zlmediakit.com" media.log
+          docker run -d --name zlm-verify-sfu-${{ matrix.name }} \
+            -e MEDIA_CONFIG_TYPE=sfu \
+            -e EXTERN_IP=127.0.0.1 \
+            -e MEDIA_SERVER_ID=ci-verify \
+            -e MEDIA_SERVICE_HOOK_BASE_URL=http://127.0.0.1:1 \
+            -e MEDIA_SERVER_SECRET=ci-verify-not-a-real-secret \
+            zlmediakit:pr-${{ matrix.name }}
+          # 证书在 HTTP API 启动之前加载（server/main.cpp），等到这一行出现再断言，不会因为还没走到而误判成通过
+          for _ in $(seq 1 30); do
+            docker logs zlm-verify-sfu-${{ matrix.name }} > sfu.log 2>&1
+            if grep -q "已启动http api 接口" sfu.log; then
+              break
+            fi
+            sleep 1
+          done
+          grep -q "已启动http api 接口" sfu.log
+          # 不用 "! grep"：bash 的 set -e 不会因为 ! 取反后的失败退出，放在中间就成了空断言
+          if grep "Add certificate of:" sfu.log; then
+            echo "SFU loaded a certificate from -s; it should generate its DTLS certificate" >&2
+            exit 1
+          fi
+
       - name: 收集容器日志
         if: always()
-        run: docker logs zlm-verify-${{ matrix.name }} 2>&1 | tail -50 || true
+        run: |
+          docker logs zlm-verify-${{ matrix.name }} 2>&1 | tail -50 || true
+          docker logs zlm-verify-sfu-${{ matrix.name }} 2>&1 | tail -50 || true

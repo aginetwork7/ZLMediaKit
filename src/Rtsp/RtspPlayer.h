@@ -13,6 +13,7 @@
 
 #include <string>
 #include <memory>
+#include <set>
 #include "Util/TimeTicker.h"
 #include "Poller/Timer.h"
 #include "Network/Socket.h"
@@ -289,10 +290,10 @@ private:
     //rtsp info
     std::string _session_id;
     uint32_t _cseq_send = 1;
-    // 最近一次信令保活的 CSeq（0 表示没有在等的）：它的回复不会被当成正在等的请求（如外接回放的 seek）的回复
-    // CSeq of the last command keepalive (0: none awaited): its answer is never taken as the answer of the request
+    // 还没回复的信令保活的 CSeq：它们的回复不会被当成正在等的请求（如外接回放的 seek）的回复
+    // CSeqs of the command keepalives not answered yet: their answers are never taken as the answer of the request
     // awaited (e.g. an external playback seek)
-    uint32_t _keepalive_cseq = 0;
+    std::set<uint32_t> _keepalive_cseqs;
     std::string _content_base;
     std::string _control_url;
 protected:   

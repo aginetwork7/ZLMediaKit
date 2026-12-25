@@ -213,6 +213,8 @@ private:
     bool _await_ext_position = false;   // 外接回放 seek 后等源确认新位置 / external playback: wait for the source to confirm the seek
     bool _ext_anchor_pending = false;   // 下一个输出关键帧按 _ext_anchor_ms 对齐绝对时间 / align the next output keyframe to _ext_anchor_ms
     uint64_t _ext_anchor_ms = 0;
+    uint64_t _ext_origin_ms = 0;        // 外接回放时间轴起点（绝对毫秒）/ the ext playback's timeline origin (absolute ms)
+    uint64_t _ext_seek_target_ms = 0;   // 正在等确认的 seek 的目标（绝对毫秒）/ target of the seek awaiting confirmation (absolute ms)
     toolkit::EventPoller::DelayTask::Ptr _ext_seek_timer;
     // 外接回放输出的时间戳从各轨第一帧往前 10 秒起算：源的时间戳可能是任意值（有的按 RTCP SR 换成墙钟），
     // 绝对时间的起点 = 位置 - 时间戳只能为正。音视频起点相近（同一时间轴）时共用一个偏移，保持同步（见 extShiftFirst）

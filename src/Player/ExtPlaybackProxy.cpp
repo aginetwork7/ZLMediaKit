@@ -115,7 +115,10 @@ bool ExtPlaybackProxy::speed(MediaSource &sender, float speed) {
     if (!std::isfinite(speed) || speed <= 0) {
         return false;
     }
-    forward(sender, "speed", true, [speed](RtspPlayer &player) {
+    // 倍速没变就不是一个要送达的控制：源在重连时也不结束拉流 / An unchanged speed is no control to deliver: it does
+    // not end the pull while the source reconnects either
+    bool changes = _speed.exchange(speed) != speed;
+    forward(sender, "speed", changes, [speed](RtspPlayer &player) {
         // 倍速没变时不发控制，也不关掉重拉 / An unchanged speed sends no control and keeps re-pulling enabled
         bool sends = player.isExtSpeedChange(speed);
         player.speed(speed);

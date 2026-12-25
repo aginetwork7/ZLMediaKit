@@ -2009,6 +2009,13 @@ void testMaskedExtPlayback(const EventPoller::Ptr &poller, const string &path) {
         // Confirmed: it goes on from a keyframe of the new position, and the first output picture's absolute time is
         // the confirmed position
         const string key = tuple.shortUrl();
+        // 前一个 seek 迟到的确认（别的位置）不放开闸门 / A late confirmation of an earlier seek (another position) does
+        // not open the gates
+        const uint64_t stale_ms = 1700000000ull * 1000 + 10000;
+        NoticeCenter::Instance().emitEvent(ExtPlaybackProxy::kBroadcastExtPlaybackPositioned, key, stale_ms);
+        sleepMS(500);
+        CHECK_TRUE(engine.count(MaskProto::kFrame) == frames);
+        CHECK_TRUE(out.takeDts().empty());
         const uint64_t position_ms = 1700000000ull * 1000 + 60000;
         NoticeCenter::Instance().emitEvent(ExtPlaybackProxy::kBroadcastExtPlaybackPositioned, key, position_ms);
         CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kFrame) > frames + 3; }, 3000));
@@ -2055,12 +2062,14 @@ struct ExtSourceScript {
     function<int(int n, const ExtSourceRequest &)> delay_ms = [](int, const ExtSourceRequest &) { return 0; };
     vector<uint64_t> replied_at; // 每个控制回复发出的时间 / when each control's answer went out
     atomic<bool> drop { false }; // 断开当前连接（下一个 RTP 节拍时）/ drop the connection (at the next RTP beat)
+    atomic<int> keepalive_delay_ms { 0 }; // 保活回复的延迟 / delay of the keepalive answers
 
     void reset() {
         lock_guard<mutex> lck(mtx);
         requests.clear();
         replied_at.clear();
         drop = false;
+        keepalive_delay_ms = 0;
         status = [](int, const ExtSourceRequest &) { return 200; };
         delay_ms = [](int, const ExtSourceRequest &) { return 0; };
     }
@@ -2163,6 +2172,14 @@ private:
             reply(cseq, 200, "Content-Base: " + url + "/\r\nContent-Type: application/sdp\r\n", sdp);
         } else if (r.method == "SETUP") {
             reply(cseq, 200, "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
+        } else if (n < 0 && (r.method == "GET_PARAMETER" || (r.method == "OPTIONS" && _played)) && g_ext_src.keepalive_delay_ms) {
+            weak_ptr<ExtSourceSession> weak_self = static_pointer_cast<ExtSourceSession>(shared_from_this());
+            getPoller()->doDelayTask(g_ext_src.keepalive_delay_ms, [weak_self, cseq]() -> uint64_t {
+                if (auto strong_self = weak_self.lock()) {
+                    strong_self->reply(cseq, 200);
+                }
+                return 0;
+            });
         } else if (n < 0) {
             reply(cseq, 200); // 首次 PLAY、保活、TEARDOWN / the first PLAY, keepalives, TEARDOWN
             if (r.method == "PLAY") {
@@ -2372,6 +2389,21 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         stop(run);
     }
     {
+        // 保活回复慢、同时有几个没回的保活：哪个保活的回复都不算 seek 的确认
+        // Slow keepalive answers with several keepalives outstanding: no keepalive's answer counts as the seek's
+        // confirmation
+        auto run = start(100);
+        g_ext_src.keepalive_delay_ms = 250;
+        g_ext_src.delay_ms = [](int, const ExtSourceRequest &) { return 650; }; // 控制超时是 800 / the control timeout is 800
+        auto before = g_ext_src.keepalives();
+        onPoller(run, [](RtspPlayer &p) { p.extSeekTo(10000); });
+        CHECK_TRUE(waitUntil([&]() { return run.positioned->load() == 1; }, 3000));
+        CHECK_TRUE(g_ext_src.keepalives() >= before + 3);
+        CHECK_TRUE(run.positioned_early->load() == 0);
+        CHECK_TRUE(run.shutdown_code->load() == -1);
+        stop(run);
+    }
+    {
         // ExtPlaybackProxy：倍速没变不发控制、断开后照常重拉；seek 超出窗口返回 false、不发控制；seek 确认后广播绝对位置；
         // 发过控制之后断开不再重拉，拉流结束
         // ExtPlaybackProxy: an unchanged speed sends no control and a disconnect still re-pulls; a seek past the window
@@ -2412,6 +2444,10 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         sleepMS(300);
         CHECK_TRUE(g_ext_src.controls().empty());
         g_ext_src.drop = true;
+        // 重连期间拉流端再要一次同样的倍速：不是要送达的控制，照常重拉 / The puller asks for the same speed again while
+        // reconnecting: no control to deliver, so it still re-pulls
+        sleepMS(300);
+        CHECK_TRUE(event.speed(*sender, 1.0f));
         CHECK_TRUE(waitUntil([&]() { return g_ext_src.count("DESCRIBE") == 2; }, 6000));
         CHECK_TRUE(waitUntil([&]() { return g_ext_src.count("PLAY") == 2; }, 3000));
         sleepMS(200);

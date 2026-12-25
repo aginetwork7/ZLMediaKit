@@ -409,6 +409,7 @@ void MaskSource::setupExtPlayback(const MediaSource::Ptr &src) {
     _ext_playback = true;
     // 第一个输出关键帧就是注册的起点 / The first output keyframe is the registered begin
     _ext_anchor_ms = ext->beginMS();
+    _ext_origin_ms = ext->originMS();
     _ext_anchor_pending = true;
     _ext_control_timeout_ms = ext->controlTimeoutMS();
     if (ext->endMS() > ext->originMS()) {
@@ -982,6 +983,16 @@ void MaskSource::onExtPositioned(uint64_t position_ms) {
     if (_state == State::kClosed) {
         return;
     }
+    // 等 seek 确认时只认这个 seek 的确认：前一个 seek 迟到的确认（新 seek 还没到源那边）不能放开新 seek 关上的闸门
+    // While a seek awaits confirmation only its own confirmation counts: a late one of the previous seek (the new seek
+    // not at the source yet) must not open the gates the new seek closed
+    static constexpr uint64_t kSeekMatchMS = 1000;
+    auto off = position_ms > _ext_seek_target_ms ? position_ms - _ext_seek_target_ms : _ext_seek_target_ms - position_ms;
+    if (_await_ext_position && off > kSeekMatchMS) {
+        InfoL << "mask: external playback position " << position_ms << " is not the seek to " << _ext_seek_target_ms
+              << ", ignored: " << _out_tuple.shortUrl();
+        return;
+    }
     // 新位置的帧从现在起到达；从关键帧开始送引擎（seek 时已关闸门），输出的第一个关键帧对齐到这个位置
     // Frames of the new position arrive from now on; they reach the engine from a keyframe (the gates closed at the
     // seek) and the first output keyframe is aligned to this position
@@ -1084,12 +1095,13 @@ void MaskSource::switchEpoch() {
 // it; the puller registers again at the target
 bool MaskSource::seekExtPlayback(const MediaSource::Ptr &src, uint32_t stamp) {
     auto self = shared_from_this();
-    _poller->async([self]() {
+    _poller->async([self, stamp]() {
         if (self->_state == State::kClosed) {
             return;
         }
         self->switchEpoch();
         self->_await_ext_position = true;
+        self->_ext_seek_target_ms = self->_ext_origin_ms + stamp;
         // 源一直不确认时关闭，不让画面停在旧位置 / Close if the source never confirms, never staying at the old position
         if (self->_ext_seek_timer) {
             self->_ext_seek_timer->cancel();

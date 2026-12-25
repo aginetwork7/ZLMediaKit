@@ -11,6 +11,7 @@
 #ifndef ZLMEDIAKIT_EXTPLAYBACKPROXY_H
 #define ZLMEDIAKIT_EXTPLAYBACKPROXY_H
 
+#include <atomic>
 #include <string>
 #include "PlayerProxy.h"
 #include "Rtsp/RtspPlayer.h"
@@ -77,6 +78,8 @@ private:
 
 private:
     std::string _key;
+    // 拉流端最近要的倍速（会话线程写、只用来判断变没变）/ The speed the puller last asked for (only tells whether it changes)
+    std::atomic<float> _speed { 1.0f };
     ExtPlaybackWindow _window;
 };
 

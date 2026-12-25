@@ -148,6 +148,7 @@ protected:
     // End the pull: no more re-pulls (a scheduled one is cancelled), the player stopped, the stream unregistered, and
     // the close callback run (once). Like close, but needs no stream object (it may be gone with the disconnect)
     void endPull(const toolkit::SockException &ex);
+    bool pullEnded() const { return _pull_ended; }
 
 private:
     // MediaSourceEvent override
@@ -174,6 +175,7 @@ private:
     ProtocolOption _option;
     std::string _pull_url;
     toolkit::Timer::Ptr _timer;
+    bool _pull_ended = false; // endPull 已执行（之后的调用什么也不做）/ endPull ran (later calls do nothing)
     std::function<void()> _on_disconnect;
     std::function<void(const TranslationInfo &info)> _on_connect;
     std::function<void(const toolkit::SockException &ex)> _on_close;

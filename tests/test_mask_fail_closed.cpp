@@ -2503,8 +2503,12 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         opts["ext_playback_range"] = "npt";
         auto played = make_shared<atomic<bool>>(false);
         auto closed = make_shared<atomic<bool>>(false);
+        auto close_calls = make_shared<atomic<int>>(0);
         proxy->setPlayCallbackOnce([played](const SockException &ex) { *played = !ex; });
-        proxy->setOnClose([closed](const SockException &) { *closed = true; });
+        proxy->setOnClose([closed, close_calls](const SockException &) {
+            *closed = true;
+            ++*close_calls;
+        });
         proxy->getPoller()->sync([&]() { proxy->play(url); });
         CHECK_TRUE(waitUntil([&]() { return played->load(); }, 3000));
         auto sender = make_shared<RtspMediaSource>(MediaTuple { DEFAULT_VHOST, "ext", "proxy_reconnect_sender", "" });
@@ -2517,7 +2521,15 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
             auto gone = make_shared<RtspMediaSource>(MediaTuple { DEFAULT_VHOST, "ext", "proxy_reconnect_gone", "" });
             CHECK_TRUE(event.speed(*gone, 2.0f));
         }
+        // 紧跟着又来几个控制（排在同一个 poller 上）：关闭回调只有一次 / More controls right behind it (queued on the
+        // same poller): the close callback runs once
+        CHECK_TRUE(event.speed(*sender, 4.0f));
+        CHECK_TRUE(event.pause(*sender, true));
         CHECK_TRUE(waitUntil([&]() { return closed->load(); }, 1000));
+        sleepMS(300);
+        CHECK_TRUE(event.seekTo(*sender, 20000));
+        sleepMS(300);
+        CHECK_TRUE(close_calls->load() == 1);
         sleepMS(3000);
         CHECK_TRUE(g_ext_src.count("DESCRIBE") == 1);
         CHECK_TRUE(g_ext_src.controls().empty());

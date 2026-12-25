@@ -276,6 +276,10 @@ bool PlayerProxy::close(MediaSource &sender) {
 }
 
 void PlayerProxy::endPull(const SockException &ex) {
+    if (_pull_ended) {
+        return;
+    }
+    _pull_ended = true;
     _retry_count = 0;
     _timer.reset();
     _muxer = nullptr;

@@ -139,7 +139,8 @@ void ExtPlaybackProxy::forward(MediaSource &sender, const char *what, bool must_
     string name = what;
     getPoller()->async([weak_self, name, must_deliver, op]() {
         auto strong_self = weak_self.lock();
-        if (!strong_self) {
+        if (!strong_self || strong_self->pullEnded()) {
+            // 拉流已经结束：之后的控制什么也不做 / The pull has ended: later controls do nothing
             return;
         }
         auto rtsp = strong_self->rtspPlayer();

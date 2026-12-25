@@ -1012,6 +1012,41 @@ void testClient(const EventPoller::Ptr &poller, const string &path) {
         release(client);
     }
     {
+        // 改倍速时 edge-mask 已经断开：持有方在出错回调里当场释放客户端（像 MaskSource 关闭时那样），请求按失败回复、
+        // 不崩溃
+        // edge-mask is gone when the speed changes: the owner releases the client right in the error callback (as
+        // MaskSource does when it closes); the request fails and nothing crashes
+        for (int round = 0; round < 20; ++round) {
+            FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+                if (msg.type == MaskProto::kOpen) {
+                    answerOpen(fd);
+                }
+                return false; // 回完 OPEN_ACK 就断开 / disconnect right after OPEN_ACK
+            });
+            MaskEngineClient::Ptr client;
+            auto st = openWith(path, 1000, client);
+            CHECK_TRUE(st->result.ok);
+            auto res = make_shared<CallResult>();
+            poller->sync([&]() {
+                if (!client) {
+                    res->done = true;
+                    return;
+                }
+                client->setOnError([&client](const string &) { client = nullptr; });
+                // 第几次断开被发现不确定：有时发送时已经断开 / When the disconnect is seen varies: sometimes at the send
+                sleepMS(round % 5 * 10);
+                client->requestSpeed(2.0f, 1, 1000, [res](bool ok, const string &reason) {
+                    res->ok = ok;
+                    res->code = reason;
+                    res->done = true;
+                });
+            });
+            CHECK_TRUE(waitUntil([res]() { return res->done.load(); }, 3000));
+            CHECK_TRUE(!res->ok);
+            release(client);
+        }
+    }
+    {
         // SPEED_ACK 按顺序对应：先拒绝再接受，各自回到各自的请求；格式错误的 SPEED_ACK 让会话失败
         // SPEED_ACKs match by order: a refusal then an acceptance each reach their own request; a malformed SPEED_ACK
         // fails the session

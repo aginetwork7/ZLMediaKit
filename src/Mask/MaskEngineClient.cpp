@@ -289,6 +289,10 @@ void MaskEngineClient::flush(uint32_t epoch) {
 }
 
 void MaskEngineClient::requestSpeed(float speed, uint32_t epoch, int timeout_ms, SpeedCB cb) {
+    // 发送失败可能经回调让持有方（MaskSource）当场释放本对象：持有自己到函数结束，发送放在最后
+    // A failed send may have the owner (MaskSource) release this object through the callbacks right away: hold self
+    // until the function ends, and send last
+    auto self = shared_from_this();
     if (_closed) {
         cb(false, "closed");
         return;
@@ -301,12 +305,7 @@ void MaskEngineClient::requestSpeed(float speed, uint32_t epoch, int timeout_ms,
         return;
     }
     _on_speed = std::move(cb);
-    Json::Value v;
-    v["speed"] = speed;
-    v["epoch"] = epoch;
-    Json::FastWriter writer;
-    send(MaskProto::encode(MaskProto::kSpeed, writer.write(v)));
-    weak_ptr<MaskEngineClient> weak_self = shared_from_this();
+    weak_ptr<MaskEngineClient> weak_self = self;
     if (_speed_timer) {
         _speed_timer->cancel();
     }
@@ -319,6 +318,11 @@ void MaskEngineClient::requestSpeed(float speed, uint32_t epoch, int timeout_ms,
         }
         return 0;
     });
+    Json::Value v;
+    v["speed"] = speed;
+    v["epoch"] = epoch;
+    Json::FastWriter writer;
+    send(MaskProto::encode(MaskProto::kSpeed, writer.write(v)));
 }
 
 void MaskEngineClient::setOnDrain(DrainCB cb) {
@@ -329,6 +333,7 @@ void MaskEngineClient::close() {
     if (_closed) {
         return;
     }
+    auto self = shared_from_this(); // 同 requestSpeed：发送之后还要改成员 / as requestSpeed: members change after the send
     send(MaskProto::encode(MaskProto::kClose, ""));
     _closed = true;
     _on_open = nullptr;

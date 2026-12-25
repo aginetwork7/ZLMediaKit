@@ -781,7 +781,8 @@ void MaskSource::onMergedVideo(uint64_t dts, uint64_t pts, const Buffer::Ptr &bu
 }
 
 void MaskSource::sendToEngine(uint64_t pts, const Buffer::Ptr &buffer, bool key_frame) {
-    _client->sendFrame(_epoch, key_frame, pts, buffer->data(), buffer->size());
+    auto client = _client; // 同 requestSpeed / as for requestSpeed
+    client->sendFrame(_epoch, key_frame, pts, buffer->data(), buffer->size());
     if (_sent_since_output++ == 0) {
         // 卡住从开始送帧算起，不从 seek / 上一次输出算起：seek 后源确认和等关键帧的时间不算
         // A stall counts from when sending resumes, not from the seek / the last output: the time the source takes to
@@ -1220,7 +1221,10 @@ void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB c
     GET_CONFIG(int, reply_timeout_ms, Mask::kOpenTimeoutMS);
     const uint32_t epoch = _epoch + 1;
     weak_ptr<MaskSource> weak_self = shared_from_this();
-    _client->requestSpeed(speed, epoch, reply_timeout_ms, [weak_self, speed, epoch, caller, cb](bool ok, const string &reason) {
+    // 用局部引用调用：请求失败关闭打码流会把 _client 置空 / Call through a local reference: a failure closing the
+    // masked stream sets _client to null
+    auto client = _client;
+    client->requestSpeed(speed, epoch, reply_timeout_ms, [weak_self, speed, epoch, caller, cb](bool ok, const string &reason) {
         auto strong_self = weak_self.lock();
         if (!strong_self || strong_self->_state != State::kActive) {
             caller->async([cb]() { cb(false, "closed"); });

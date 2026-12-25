@@ -1210,8 +1210,16 @@ bool MaskSource::pause(MediaSource &sender, bool pause) {
 }
 
 void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB cb) {
-    // 直播打码流、引擎会话还没建立、倍速没变：不用问引擎，交给 speed() 处理
-    // Live masked stream, engine session not up, or unchanged speed: nothing to ask, speed() handles it
+    // OPEN 已发出、还没回复：引擎的倍速已由 OPEN 定下，speed() 无法再通知引擎，按未就绪拒绝（503，会话保留）
+    // OPEN sent but not answered: the engine's speed is fixed by that OPEN and speed() cannot tell it, so refuse as not
+    // ready (503, the session stays)
+    if ((_replay || _ext_playback) && _state == State::kOpening && speed != _speed) {
+        caller->async([cb]() { cb(false, "pending"); });
+        return;
+    }
+    // 直播打码流、OPEN 还没发出（OPEN 会带上新倍速）、倍速没变：不用问引擎，交给 speed() 处理
+    // Live masked stream, OPEN not sent yet (it will carry the new speed), or unchanged speed: nothing to ask,
+    // speed() handles it
     if (!(_replay || _ext_playback) || _state != State::kActive || speed == _speed) {
         _granted_speed = speed;
         _granted_epoch = _epoch;
@@ -1224,9 +1232,14 @@ void MaskSource::askSpeed(float speed, const EventPoller::Ptr &caller, SpeedCB c
     // 用局部引用调用：请求失败关闭打码流会把 _client 置空 / Call through a local reference: a failure closing the
     // masked stream sets _client to null
     auto client = _client;
-    client->requestSpeed(speed, epoch, reply_timeout_ms, [weak_self, speed, epoch, caller, cb](bool ok, const string &reason) {
+    weak_ptr<MaskEngineClient> weak_client = client;
+    client->requestSpeed(speed, epoch, reply_timeout_ms, [weak_self, weak_client, speed, epoch, caller, cb](bool ok, const string &reason) {
         auto strong_self = weak_self.lock();
-        if (!strong_self || strong_self->_state != State::kActive) {
+        auto client = weak_client.lock();
+        // 会话失败（客户端已被 fail 关闭，打码流随后关闭）不是可重试的拒绝：一律按 closed（503）回复
+        // A session failure (the client closed by fail(), the masked stream closing next) is never a retryable
+        // refusal: always answered as closed (503)
+        if (!strong_self || strong_self->_state != State::kActive || !client || client->closed()) {
             caller->async([cb]() { cb(false, "closed"); });
             return;
         }

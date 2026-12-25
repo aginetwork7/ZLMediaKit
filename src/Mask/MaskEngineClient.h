@@ -79,6 +79,8 @@ public:
     // Graceful end: send CLOSE then disconnect. A SpeedCB still waiting for SPEED_ACK is called once, synchronously
     // inside close(), with (false, "closed"); no other callbacks follow
     void close();
+    // 会话已结束（close 或 fail）/ The session has ended (close or fail)
+    bool closed() const { return _closed; }
 
     // 已排队未发出的消息数 / Messages queued but not yet written
     size_t pendingMessages();

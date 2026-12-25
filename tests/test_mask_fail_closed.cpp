@@ -1493,6 +1493,54 @@ void testMaskedPlayback(const EventPoller::Ptr &poller, const string &path) {
         }
         setConfig(Mask::kMaxPendingFrames, "60");
     }
+    {
+        // OPEN 已发出、还没回复时改倍速：引擎的倍速已由 OPEN 定下，按未就绪拒绝，不当作已接受
+        // A speed change while OPEN is sent but unanswered: the engine's speed is fixed by that OPEN, so it is refused
+        // as not ready, never taken as granted
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+            if (msg.type == MaskProto::kOpen) {
+                sleepMS(800);
+            }
+            return echoMasked(fd, msg);
+        });
+        TestSource replay(replay_app, "dev5/ch1/main/sid_ffff", true);
+        auto masked = findMaskedPlayback(replay, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            auto opened = make_shared<CallResult>();
+            CHECK_TRUE(MaskSource::acquire(*masked, poller, [opened](bool ok, const string &code) {
+                opened->ok = ok;
+                opened->done = true;
+            }) == MaskSource::Acquire::kPending);
+            CHECK_TRUE(waitUntil([&]() { return engine.count(MaskProto::kOpen) == 1; }, 2000));
+            auto refused = requestSpeed(masked, poller, 2.0f);
+            CHECK_TRUE(!refused->ok && refused->code == "pending");
+            CHECK_TRUE(string(MaskProto::refusalStatus(refused->code)) == "503 Service Unavailable");
+            CHECK_TRUE(waitUntil([opened]() { return opened->done.load(); }, 3000) && opened->ok);
+            CHECK_TRUE(engine.count(MaskProto::kSpeed) == 0);
+        }
+    }
+    {
+        // 等 SPEED_ACK 时引擎让整个会话失败（BUSY）：不是可重试的拒绝（453），按 closed（503）回复
+        // The engine fails the whole session (BUSY) while a SPEED awaits its answer: not a retryable refusal (453),
+        // answered as closed (503)
+        FakeEngine engine(path, [](int fd, const MaskProto::Message &msg) {
+            if (msg.type == MaskProto::kSpeed) {
+                writeAll(fd, MaskProto::encode(MaskProto::kBusy, "{\"reason\":\"busy\",\"detail\":\"engine full\"}"));
+                return false;
+            }
+            return echoMasked(fd, msg);
+        });
+        TestSource replay(replay_app, "dev6/ch1/main/sid_gggg", true);
+        auto masked = findMaskedPlayback(replay, session);
+        CHECK_TRUE(masked != nullptr);
+        if (masked) {
+            CHECK_TRUE(acquire(masked, poller)->ok);
+            auto failed = requestSpeed(masked, poller, 2.0f);
+            CHECK_TRUE(!failed->ok && failed->code == "closed");
+            CHECK_TRUE(string(MaskProto::refusalStatus(failed->code)) == "503 Service Unavailable");
+        }
+    }
 }
 
 // 一个最简单的 RTSP 客户端：每次发一个请求、读一个回复 / A minimal RTSP client: one request, one reply at a time

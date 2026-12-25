@@ -32,6 +32,7 @@ int main() {
 #include <atomic>
 #include <csignal>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +53,7 @@ int main() {
 #include "Mask/MaskSource.h"
 #include "Network/Session.h"
 #include "Network/TcpServer.h"
+#include "Player/ExtPlaybackProxy.h"
 #include "Poller/EventPoller.h"
 #include "Record/MP4Muxer.h"
 #include "Rtsp/RtspMediaSource.h"
@@ -1972,11 +1974,13 @@ struct ExtSourceScript {
     function<int(int n, const ExtSourceRequest &)> status = [](int, const ExtSourceRequest &) { return 200; };
     function<int(int n, const ExtSourceRequest &)> delay_ms = [](int, const ExtSourceRequest &) { return 0; };
     vector<uint64_t> replied_at; // 每个控制回复发出的时间 / when each control's answer went out
+    atomic<bool> drop { false }; // 断开当前连接（下一个 RTP 节拍时）/ drop the connection (at the next RTP beat)
 
     void reset() {
         lock_guard<mutex> lck(mtx);
         requests.clear();
         replied_at.clear();
+        drop = false;
         status = [](int, const ExtSourceRequest &) { return 200; };
         delay_ms = [](int, const ExtSourceRequest &) { return 0; };
     }
@@ -1994,6 +1998,14 @@ struct ExtSourceScript {
             }
         }
         return out;
+    }
+    size_t count(const string &method) {
+        lock_guard<mutex> lck(mtx);
+        size_t n = 0;
+        for (auto &r : requests) {
+            n += r.method == method;
+        }
+        return n;
     }
     size_t keepalives() {
         lock_guard<mutex> lck(mtx);
@@ -2096,6 +2108,10 @@ private:
         getPoller()->doDelayTask(40, [weak_self]() -> uint64_t {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
+                return 0;
+            }
+            if (g_ext_src.drop.exchange(false)) {
+                strong_self->shutdown(SockException(Err_other, "dropped by the test"));
                 return 0;
             }
             auto seq = strong_self->_seq++;
@@ -2274,6 +2290,61 @@ void testExtPlaybackRtsp(const EventPoller::Ptr &poller) {
         CHECK_TRUE(g_ext_src.keepalives() > before);
         CHECK_TRUE(run.positioned->load() == 0);
         stop(run);
+    }
+    {
+        // ExtPlaybackProxy：倍速没变不发控制、断开后照常重拉；seek 超出窗口返回 false、不发控制；seek 确认后广播绝对位置；
+        // 发过控制之后断开不再重拉，拉流结束
+        // ExtPlaybackProxy: an unchanged speed sends no control and a disconnect still re-pulls; a seek past the window
+        // returns false and sends nothing; a confirmed seek broadcasts its absolute position; once a control has been
+        // sent a disconnect no longer re-pulls and the pull ends
+        g_ext_src.reset();
+        MediaTuple tuple { DEFAULT_VHOST, "ext", "proxy_test", "" };
+        auto proxy = make_shared<ExtPlaybackProxy>(tuple, ProtocolOption(), 3);
+        auto &opts = static_cast<mINI &>(*proxy);
+        opts[Client::kRtpType] = Rtsp::RTP_TCP;
+        opts[Client::kTimeoutMS] = 800;
+        opts[Client::kMediaTimeoutMS] = 60000;
+        opts[Client::kBeatIntervalMS] = 60000;
+        opts["ext_playback_begin"] = 1700000000;
+        opts["ext_playback_end"] = 1700003600;
+        opts["ext_playback_range"] = "npt";
+        auto played = make_shared<atomic<bool>>(false);
+        auto closed = make_shared<atomic<bool>>(false);
+        proxy->setPlayCallbackOnce([played](const SockException &ex) { *played = !ex; });
+        proxy->setOnClose([closed](const SockException &) { *closed = true; });
+        static int tag;
+        auto positioned_at = make_shared<atomic<uint64_t>>(0);
+        NoticeCenter::Instance().addListener(&tag, ExtPlaybackProxy::kBroadcastExtPlaybackPositioned,
+            [positioned_at, tuple](const string &key, const uint64_t &position_ms) {
+                if (key == tuple.shortUrl()) {
+                    *positioned_at = position_ms;
+                }
+            });
+        proxy->getPoller()->sync([&]() { proxy->play(url); });
+        CHECK_TRUE(waitUntil([&]() { return played->load(); }, 3000));
+        // 控制只看 sender 的 shared_ptr，不需要注册 / The controls only need the sender's shared_ptr, not a registration
+        auto sender = make_shared<RtspMediaSource>(MediaTuple { DEFAULT_VHOST, "ext", "proxy_sender", "" });
+        auto &event = static_cast<MediaSourceEvent &>(*proxy);
+
+        CHECK_TRUE(event.speed(*sender, 1.0f));
+        CHECK_TRUE(!event.speed(*sender, NAN) && !event.speed(*sender, INFINITY) && !event.speed(*sender, 0));
+        CHECK_TRUE(!event.seekTo(*sender, 3600 * 1000));
+        sleepMS(300);
+        CHECK_TRUE(g_ext_src.controls().empty());
+        g_ext_src.drop = true;
+        CHECK_TRUE(waitUntil([&]() { return g_ext_src.count("DESCRIBE") == 2; }, 6000));
+        CHECK_TRUE(waitUntil([&]() { return g_ext_src.count("PLAY") == 2; }, 3000));
+        sleepMS(200);
+        CHECK_TRUE(!closed->load());
+
+        CHECK_TRUE(event.seekTo(*sender, 10000));
+        CHECK_TRUE(waitUntil([&]() { return positioned_at->load() == 1700000000ull * 1000 + 10000; }, 3000));
+        g_ext_src.drop = true;
+        CHECK_TRUE(waitUntil([&]() { return closed->load(); }, 3000));
+        sleepMS(3000);
+        CHECK_TRUE(g_ext_src.count("DESCRIBE") == 2);
+        NoticeCenter::Instance().delListener(&tag);
+        proxy->getPoller()->sync([&]() { proxy = nullptr; });
     }
     server = nullptr;
 }

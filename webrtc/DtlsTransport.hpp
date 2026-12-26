@@ -84,10 +84,14 @@ namespace RTC
             using Ptr = std::shared_ptr<DtlsEnvironment>;
             ~DtlsEnvironment();
             static DtlsEnvironment& Instance();
+            // 只挂 ML-DSA-87 证书的那一套（D25）；这个进程生成不了 ML-DSA 证书时返回 nullptr。
+            // ML-DSA-only environment (D25); nullptr when this process cannot generate an ML-DSA certificate.
+            static Ptr MldsaInstance();
 
         private:
-            DtlsEnvironment();
+            explicit DtlsEnvironment(bool mldsa87 = false);
             void GenerateCertificateAndPrivateKey();
+            void GenerateMldsa87CertificateAndPrivateKey();
             bool ReadCertificateAndPrivateKeyFromContext(SSL_CTX *ctx);
             void CreateSslCtx();
             void GenerateFingerprints();
@@ -97,6 +101,7 @@ namespace RTC
             EVP_PKEY* privateKey{ nullptr };
             SSL_CTX* sslCtx{ nullptr };
             std::vector<Fingerprint> localFingerprints;
+            bool mldsa87{ false };
         };
 
     public:
@@ -175,8 +180,16 @@ namespace RTC
         static std::vector<SrtpCryptoSuiteMapEntry> srtpCryptoSuites;
 
     public:
-        DtlsTransport(toolkit::EventPoller::Ptr poller, Listener* listener);
+        // mldsa87：这个会话用只挂 ML-DSA-87 证书的 SSL_CTX（URL 带 dtls_cert=mldsa87）。
+        // 进程里没有 ML-DSA 证书时落回传统证书，用 UsesMldsa87() 看实际用的是哪张。
+        // mldsa87: use the ML-DSA-87-only SSL_CTX for this session; falls back to the classic one when
+        // the process has no ML-DSA certificate (UsesMldsa87() tells which one is in use).
+        DtlsTransport(toolkit::EventPoller::Ptr poller, Listener* listener, bool mldsa87 = false);
         ~DtlsTransport();
+
+        // 进程启动时调一次：两张 DTLS 证书（传统 / ML-DSA-87）现生成，不等第一个会话。
+        // Called once at startup so both DTLS certificates exist before the first session.
+        static void CreateCertificates();
 
     public:
         void Dump() const;
@@ -184,6 +197,16 @@ namespace RTC
         std::vector<Fingerprint>& GetLocalFingerprints() const
         {
             return env->localFingerprints;
+        }
+        bool UsesMldsa87() const
+        {
+            return env->mldsa87;
+        }
+        // 最近一次握手失败时 OpenSSL 给的原因（例如 no suitable signature algorithm），没有时为空。
+        // The OpenSSL reason of the last handshake failure, empty when there is none.
+        const std::string& GetFailureReason() const
+        {
+            return this->failureReason;
         }
         bool SetRemoteFingerprint(Fingerprint fingerprint);
         void ProcessDtlsData(const uint8_t* data, size_t len);
@@ -245,6 +268,7 @@ namespace RTC
         bool handshakeDone{ false };
         bool handshakeDoneNow{ false };
         std::string remoteCert;
+        std::string failureReason;
         //最大不超过mtu
         static constexpr int SslReadBufferSize{ 2000 };
         uint8_t sslReadBuffer[SslReadBufferSize];

@@ -477,6 +477,14 @@ int start_main(int argc,char *argv[]) {
             };
         }
         g_reload_certificates();
+#if defined(ENABLE_WEBRTC)
+        // 两张 DTLS 证书（传统 / ML-DSA-87，D25）在启动时生成，要在上面加载完 -s 证书之后：传统那张优先用它。
+        // 设备（media 配置，rtc 两个端口都是 0）不用 WebRTC，不生成。
+        // Both DTLS certificates are generated at startup, after the -s certificates (the classic one prefers them).
+        if (webrtc_enabled) {
+            RTC::DtlsTransport::CreateCertificates();
+        }
+#endif
 
         std::string listen_ip = mINI::Instance()[General::kListenIP];
         uint16_t shellPort = mINI::Instance()[Shell::kPort];

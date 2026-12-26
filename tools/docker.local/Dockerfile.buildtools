@@ -8,9 +8,28 @@ RUN apt-get update && \
     ca-certificates \
     net-tools \
     iputils-ping \
-    libssl-dev \
     python3 \
     python3-dev && \
     apt-get autoremove -y && \
     apt-get clean -y && \
     rm -rf /var/lib/apt/lists/*
+
+# 和生产 dockerfile 保持一致：自己编 OpenSSL 静态链，默认版本也要一致。
+# ubuntu:24.04 自带的是 3.0.13，TLS 默认组表里没有 X25519MLKEM768（3.5.0 起才有）。
+# 两个 ARG 必须成对修改，改法、退回 3.5 的办法和校验和来源都见仓库根目录的 dockerfile。
+ARG OPENSSL_VERSION=4.1.1
+ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+ARG OPENSSL_PREFIX=/usr/local/openssl
+RUN apt-get update && \
+    DEBIAN_FRONTEND="noninteractive" apt-get install -y --no-install-recommends wget && \
+    cd /tmp && \
+    wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \
+    echo "${OPENSSL_SHA256}  openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c - && \
+    tar xf "openssl-${OPENSSL_VERSION}.tar.gz" && \
+    cd "openssl-${OPENSSL_VERSION}" && \
+    ./config --prefix=${OPENSSL_PREFIX} --openssldir=${OPENSSL_PREFIX}/ssl --libdir=lib no-shared no-docs && \
+    make -j $(nproc) && \
+    make install_sw && \
+    cd /tmp && rm -rf "openssl-${OPENSSL_VERSION}" "openssl-${OPENSSL_VERSION}.tar.gz" && \
+    apt-get clean -y && rm -rf /var/lib/apt/lists/* && \
+    ${OPENSSL_PREFIX}/bin/openssl version

@@ -95,6 +95,9 @@ public:
     virtual void setLocalIp(std::string localIp) {}
     virtual void setPreferredTcp(bool flag) {}
     virtual void setSessionType(std::string sessionType) {}
+    // URL 参数 dtls_cert（D25）：mldsa87 = 这个会话的 DTLS 用 ML-DSA-87 证书，空 = 传统证书
+    // The dtls_cert URL argument (D25): mldsa87 = this session's DTLS uses the ML-DSA-87 certificate
+    virtual void setDtlsCert(const std::string &dtls_cert) {}
 
     using onGatheringCandidateCB = std::function<void(const std::string& transport_identifier, const std::string& candidate, const std::string& ufrag, const std::string& pwd)>;
     virtual void gatheringCandidate(IceServerInfo::Ptr ice_server, onGatheringCandidateCB cb = nullptr) = 0;
@@ -173,6 +176,7 @@ public:
 
     const std::string& getIdentifier() const override;
     const std::string& deleteRandStr() const override;
+    void setDtlsCert(const std::string &dtls_cert) override;
 
     void inputSockData(const char *buf, int len, const toolkit::SocketHelper::Ptr& socket, struct sockaddr *addr = nullptr, int addr_len = 0);
     void inputSockData(const char *buf, int len, const IceTransport::Pair::Ptr& pair = nullptr);
@@ -316,6 +320,9 @@ private:
     toolkit::EventPoller::Ptr _poller;
     uint64_t _create_time_ms = 0;
     DtlsTransport::Ptr  _dtls_transport;
+    // 调用方给的 dtls_cert 原值，只用于日志：失败时要能看出这个会话带没带标志
+    // The dtls_cert value the caller sent, for logs only
+    std::string _dtls_cert;
     SrtpSession::Ptr _srtp_session_send;
     SrtpSession::Ptr _srtp_session_recv;
     toolkit::Ticker _ticker;

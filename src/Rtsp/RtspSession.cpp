@@ -12,10 +12,12 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <cstdlib>
 #include <sys/stat.h>
 #include "Common/config.h"
 #include "UDPServer.h"
 #include "RtspSession.h"
+#include "RtspAuthMode.h"
 #include "Util/MD5.h"
 #include "Util/base64.h"
 #include "RtpMultiCaster.h"
@@ -610,7 +612,25 @@ void RtspSession::emitOnPlay(){
     _emit_on_play = true;
 }
 
+// ZLM_RTSP_AUTH_MODE, see RtspAuthMode.h. Set once by loadRtspAuthMode() before the RTSP servers start.
+static RtspAuthMode s_rtsp_auth_mode = kDefaultRtspAuthMode;
+
+void loadRtspAuthMode() {
+    s_rtsp_auth_mode = parseRtspAuthMode(std::getenv("ZLM_RTSP_AUTH_MODE"));
+    if (s_rtsp_auth_mode == RtspAuthMode::Off) {
+        WarnL << "ZLM_RTSP_AUTH_MODE=off: RTSP players are asked for no account; anyone who reaches the RTSP port can play every stream";
+    } else {
+        InfoL << "ZLM_RTSP_AUTH_MODE=on: RTSP players log in as before (rtsp.authFile or the on_rtsp_realm hook)";
+    }
+}
+
 void RtspSession::handleReq_Describe(const Parser &parser) {
+    if (!rtspDescribeAsksAccount(s_rtsp_auth_mode)) {
+        // No RTSP account asked: go on to the generic play check (on_play), as upstream does without RTSP auth.
+        // 不要 RTSP 账号：直接走通用播放鉴权（on_play），与上游未开 RTSP 鉴权时一致。
+        emitOnPlay();
+        return;
+    }
     //该请求中的认证信息
     auto authorization = parser["Authorization"];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());

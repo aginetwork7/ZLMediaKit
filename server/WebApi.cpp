@@ -8,7 +8,9 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <algorithm>
 #include <sys/stat.h>
 #include <math.h>
@@ -38,6 +40,7 @@
 #endif //ENABLE_MYSQL
 
 #include "WebApi.h"
+#include "ApiAuth.h"
 #include "WebHook.h"
 #include "LogRedact.h"
 #include "FFmpegSource.h"
@@ -739,6 +742,23 @@ void getThreadsLoad(TaskExecutorGetterImp &getter, API_ARGS_MAP_ASYNC) {
     });
 }
 
+// ZLM_API_AUTH_MODE: see ApiAuth.h. Set once in installWebApi().
+static ApiAuthMode s_api_auth_mode = ApiAuthMode::On;
+
+// The socket's own peer address. HttpSession::get_peer_ip() returns the
+// http.forwarded_ip_header value when that setting is used, and any client can
+// send that header, so it must not decide who skips the secret.
+// 必须用 socket 的原始对端地址：配置了 http.forwarded_ip_header 时，
+// HttpSession::get_peer_ip() 返回请求头里的值，客户端可以伪造。
+static std::string socketPeerIp(toolkit::SockInfo &sender) {
+    if (auto session = dynamic_cast<toolkit::Session *>(&sender)) {
+        return session->toolkit::Session::get_peer_ip();
+    }
+    // Not a Session: the virtual get_peer_ip() may be the forwarded header, so never exempt.
+    // 不是 Session 时拿不到可信的 socket 地址，返回空串，不免 secret。
+    return std::string();
+}
+
 static constexpr char kLoginCookiePath[] = "/";
 static constexpr char kUnLoginCookieName[] = "ZLM_UNLOGIN";
 static constexpr char kLoginedCookieName[] = "ZLM_LOGINED";
@@ -752,6 +772,9 @@ void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &he
     auto ip = sender.get_peer_ip();
     if (!HttpFileManager::isIPAllowed(ip)) {
         throw AuthException("Your ip is not allowed to access the service.");
+    }
+    if (apiSecretExempt(s_api_auth_mode, socketPeerIp(sender))) {
+        return;
     }
 
     try {
@@ -811,8 +834,23 @@ static string getWebRtcMediaKey(const string &app, const string &stream) {
  * POST method parameters support application/json and application/x-www-form-urlencoded methods
 
  * [AUTO-TRANSLATED:62e68c43]
+ *
+ * 还会读取环境变量 ZLM_API_AUTH_MODE（见 ApiAuth.h），设定之后每次 check_secret 用的模式；
+ * 取值非法时在注册任何接口之前抛 std::invalid_argument，调用方必须捕获（start_main 打日志后退出）。
+ * Also reads ZLM_API_AUTH_MODE (see ApiAuth.h) and sets the mode every later check_secret call
+ * uses. Throws std::invalid_argument for an invalid value, before any API is registered;
+ * callers must catch it (start_main logs it and exits).
  */
 void installWebApi() {
+    // Throws std::invalid_argument for an invalid ZLM_API_AUTH_MODE; start_main logs it and exits.
+    s_api_auth_mode = parseApiAuthMode(std::getenv("ZLM_API_AUTH_MODE"));
+    if (s_api_auth_mode == ApiAuthMode::Loopback) {
+        InfoL << "ZLM_API_AUTH_MODE=loopback: HTTP API callers on loopback addresses need no secret";
+    } else if (s_api_auth_mode == ApiAuthMode::Off) {
+        WarnL << "ZLM_API_AUTH_MODE=off: the HTTP API asks no caller for the secret; development only";
+    } else {
+        InfoL << "ZLM_API_AUTH_MODE=on: every HTTP API caller needs the secret";
+    }
     addHttpListener();
 
     // 获取线程负载  [AUTO-TRANSLATED:3b0ece5c]

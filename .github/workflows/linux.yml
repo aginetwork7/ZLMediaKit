@@ -13,6 +13,11 @@ jobs:
     - name: 下载submodule源码
       run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
 
+    # dockerfile 打的管理页补丁要能打到当前固定的 webassist 上；在这里先查，不用等打 tag 构建镜像才发现。
+    # The dockerfile patches the pinned webassist; check it applies here instead of at tag build time.
+    - name: 检查 webassist 补丁
+      run: git apply --check --directory=www/webassist docker/webassist-optional-secret.patch
+
     - name: 下载 SRTP
       uses: actions/checkout@v2
       with:

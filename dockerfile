@@ -39,6 +39,13 @@ RUN wget https://github.com/cisco/libsrtp/archive/v2.3.0.tar.gz -O libsrtp-2.3.0
 COPY . /opt/media/ZLMediaKit
 WORKDIR /opt/media/ZLMediaKit
 
+# 管理页（上游子模块 www/webassist）打补丁：地址里没有 secret 时先问 ZLM 是否需要，
+# ZLM_API_AUTH_MODE 放行时照常加载（经 HTTP 网关打开不用再带 ?secret=）。补丁对不上就构建失败。
+# Patch the management page (upstream submodule www/webassist): without ?secret= it asks
+# ZLM whether one is needed and loads when ZLM_API_AUTH_MODE lets the caller in (the HTTP
+# gateway no longer adds ?secret=). The build fails when the patch no longer applies.
+RUN git apply --directory=www/webassist docker/webassist-optional-secret.patch
+
 RUN mkdir -p build release/linux/${MODEL}/
 
 WORKDIR /opt/media/ZLMediaKit/build

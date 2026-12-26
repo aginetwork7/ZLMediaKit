@@ -796,10 +796,6 @@ static string getWebRtcSignalingLabel(const WebRtcTransportImp &transport) {
     }
     return WebRtcTransport::SignalingProtocolsStr(transport.getSignalingProtocols());
 }
-
-static string getWebRtcMediaKey(const string &app, const string &stream) {
-    return app + "\n" + stream;
-}
 #endif
 
 /**
@@ -2304,25 +2300,8 @@ void installWebApi() {
             return left->getIdentifier() < right->getIdentifier();
         });
 
-        unordered_map<string, string> whip_parent_by_media;
-        for (const auto &transport : transports) {
-            if (!transport->isWhipPublisher()) {
-                continue;
-            }
-            if (auto batch = std::dynamic_pointer_cast<MultiSourceWebRtcPusher>(transport)) {
-                auto media_info = batch->getMediaInfo();
-                auto session = BatchPublishSessionManager::Instance().getSession(media_info.app, media_info.stream);
-                if (!session) {
-                    continue;
-                }
-                for (const auto &source_id : session->getBoundSourceIds()) {
-                    whip_parent_by_media.emplace(getWebRtcMediaKey(media_info.app, source_id), transport->getIdentifier());
-                }
-            } else if (auto pusher = std::dynamic_pointer_cast<WebRtcPusher>(transport)) {
-                auto &media_info = pusher->getMediaInfo();
-                whip_parent_by_media.emplace(getWebRtcMediaKey(media_info.app, media_info.stream), transport->getIdentifier());
-            }
-        }
+        // The traffic metering attributes WHEP players to their publisher the same way.
+        auto whip_parent_by_media = getWhipPublishersByMedia(transports);
 
         unordered_map<string, Json::UInt64> viewer_count_by_parent;
         for (const auto &transport : transports) {
@@ -2338,7 +2317,7 @@ void installWebApi() {
             if (parent == whip_parent_by_media.end()) {
                 continue;
             }
-            ++viewer_count_by_parent[parent->second];
+            ++viewer_count_by_parent[parent->second.transport_id];
         }
 
         val["total"] = (Json::UInt64)transports.size();
@@ -2374,7 +2353,7 @@ void installWebApi() {
                 if (transport->isWhepPlayer()) {
                     auto it = whip_parent_by_media.find(getWebRtcMediaKey(media_info.app, media_info.stream));
                     if (it != whip_parent_by_media.end()) {
-                        item["parentId"] = it->second;
+                        item["parentId"] = it->second.transport_id;
                     }
                 }
             } else if (auto pusher = std::dynamic_pointer_cast<WebRtcPusher>(transport)) {

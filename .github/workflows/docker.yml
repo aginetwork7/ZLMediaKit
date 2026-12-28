@@ -70,13 +70,27 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: MODEL=Release
+          # scope 名里的 arm64 是历史名字：同一次构建现在同时产出 arm64 和 amd64，两种架构的层都存在这个 scope 里，
+          # 改名等于丢掉现有缓存，所以保留原名
+          # The arm64 in the scope name is historical: one build now produces both arm64 and amd64 and both
+          # architectures' layers live in this scope; renaming it would throw the existing cache away
           cache-from: |
             type=gha,scope=zlm-linux-arm64-release
             type=registry,ref=${{ vars.IMAGES_REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
           cache-to: |
             type=gha,scope=zlm-linux-arm64-release,mode=max
             type=registry,ref=${{ vars.IMAGES_REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
-          platforms: linux/arm64
+          # 发版镜像要带 amd64，x86 server 才能拉同一个 tag（ET-376）。amd64 在 arm runner 上由 QEMU 模拟编译，
+          # 不是交叉编译，比 arm64 慢很多：tag v0.0.2-alpha.1-barry 实测整个 job 38m46s，其中 amd64 编译 30 分钟，
+          # 而 arm64 单架构带缓存是 5～6 分钟。两个架构在同一次 build-push 里推出一个多架构 manifest，
+          # 所以 amd64 编译失败时这个版本 tag 连 arm64 镜像都不会有；真遇到先把 platforms 改回 linux/arm64 发版，再单独排查 amd64。
+          # amd64 ships so x86 servers can pull the same tag (ET-376). It is emulated under QEMU on the arm
+          # runner, not cross-compiled, and is much slower than arm64: tag v0.0.2-alpha.1-barry measured 38m46s
+          # for the whole job, 30 min of it the amd64 compile, against 5-6 min for a cached arm64-only build.
+          # Both platforms go out as one multi-arch manifest from this single build-push, so a failing amd64
+          # build leaves the version tag with no image at all, arm64 included; the stopgap is to set platforms
+          # back to linux/arm64 for that release and investigate amd64 separately.
+          platforms: linux/arm64,linux/amd64
 
       # Sign the resulting Docker image digest except on PRs.
       # This will only write to the public Rekor transparency log when the Docker

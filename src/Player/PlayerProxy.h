@@ -140,6 +140,18 @@ public:
     const MediaTuple& getMediaTuple() const { return _tuple; }
     const ProtocolOption& getOption() const { return _option; }
 
+protected:
+    // 之后断开时不再重拉（直接回调关闭）/ No re-pull after a later disconnect (the close callback runs instead)
+    void disableRetry() { _retry_count = 0; }
+    // 结束拉流：不再重拉（已经排上的也取消）、停掉播放器、注销流，并回调关闭（只此一次）。和 close 一样，但不需要
+    // 流对象（它可能已随断开被释放）
+    // End the pull: no more re-pulls (a scheduled one is cancelled), the player stopped, the stream unregistered, and
+    // the close callback run (once). Like close, but needs no stream object (it may be gone with the disconnect)
+    void endPull(const toolkit::SockException &ex);
+    // 拉流已经结束（关闭回调已执行：close、重试用完、endPull 都算）/ The pull has ended (the close callback ran:
+    // close, retries used up and endPull alike)
+    bool pullEnded() const { return _pull_ended; }
+
 private:
     // MediaSourceEvent override
     bool close(MediaSource &sender) override;
@@ -165,6 +177,10 @@ private:
     ProtocolOption _option;
     std::string _pull_url;
     toolkit::Timer::Ptr _timer;
+    bool _pull_ended = false; // 关闭回调已执行，见 closeOnce / the close callback ran, see closeOnce
+    // 所有结束拉流的路径都经它回调关闭，只回调一次 / Every path that ends the pull runs the close callback through
+    // it, once only
+    void closeOnce(const toolkit::SockException &ex);
     std::function<void()> _on_disconnect;
     std::function<void(const TranslationInfo &info)> _on_connect;
     std::function<void(const toolkit::SockException &ex)> _on_close;

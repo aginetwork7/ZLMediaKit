@@ -125,6 +125,9 @@ private:
     // 处理play方法，开始或恢复播放  [AUTO-TRANSLATED:f15d151d]
     // Handle the PLAY method, start or resume playback
     void handleReq_Play(const Parser &parser);
+    // 等 edge-mask 回复后接着处理 PLAY：恢复那个 PLAY 的 CSeq 再重入 handleReq_Play
+    // Go on with a PLAY once edge-mask has answered: restore that PLAY's CSeq and re-enter handleReq_Play
+    void resumeMaskedPlay(const Parser &parser, int cseq);
     // 处理pause方法，暂停播放  [AUTO-TRANSLATED:0c3b8f79]
     // Handle the PAUSE method, pause playback
     void handleReq_Pause(const Parser &parser);
@@ -283,6 +286,18 @@ private:
     // 真实 active 播放会话配额持有标记（进入 PLAY 后置位，析构时归还）
     bool _play_quota_acquired = false;
     bool _play_quota_is_replay = false;
+    // PLAY 前的打码检查已通过：非打码流直接通过，打码流在 edge-mask 会话建立后通过
+    // The pre-PLAY mask check has passed: right away for unmasked streams, once the edge-mask session is up for masked ones
+    bool _mask_checked = false;
+    // 一个 PLAY 正在等 edge-mask 回复（建会话或改倍速），期间再来的 PLAY 回 455
+    // A PLAY awaits edge-mask's answer (session setup or speed change); another PLAY meanwhile gets 455
+    bool _mask_play_pending = false;
+    // edge-mask 已接受的倍速：等待回复后重入 PLAY 时用一次就清掉（kNoGrantedSpeed）
+    // The speed edge-mask accepted: used once by the PLAY re-entered after the answer, then cleared (kNoGrantedSpeed)
+    static constexpr float kNoGrantedSpeed = -1;
+    float _mask_granted_speed = kNoGrantedSpeed;
+    // 这个会话回过 PLAY 200（之后的 PLAY 才是 seek / 恢复）/ This session has answered a PLAY with 200 (later PLAYs seek / resume)
+    bool _play_answered = false;
 };
 
 /**

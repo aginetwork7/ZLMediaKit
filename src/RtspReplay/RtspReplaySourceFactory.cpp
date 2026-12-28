@@ -62,6 +62,13 @@ void createReplaySession(const string &schema, const string &vhost, const string
     RtspReplaySourceFactory::create(schema, vhost, streamId, out_session_stream);
 }
 
+constexpr const char *RtspReplaySourceFactory::kSessionSuffix;
+
+string RtspReplaySourceFactory::recordingStream(const string &session_stream) {
+    auto pos = session_stream.rfind(kSessionSuffix);
+    return pos == string::npos ? session_stream : session_stream.substr(0, pos);
+}
+
 void RtspReplaySourceFactory::create(const string &schema, const string &vhost, const string &streamId, string &out_session_stream) {
     auto create_begin = std::chrono::steady_clock::now();
     int64_t parse_ms = 0;
@@ -86,7 +93,7 @@ void RtspReplaySourceFactory::create(const string &schema, const string &vhost, 
     }
 
     try {
-        auto session_stream = request._device_id + "/" + request._channel_id + "/" + request._stream_type + "/sid_" + makeRandStr(8);
+        auto session_stream = request._device_id + "/" + request._channel_id + "/" + request._stream_type + kSessionSuffix + makeRandStr(8);
 
         ProtocolOption option;
         option.enable_mp4 = false;

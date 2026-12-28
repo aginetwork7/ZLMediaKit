@@ -496,21 +496,15 @@ void WebRtcTransport::OnDtlsTransportConnected(
 // OpenSSL 把一程里的多条记录连着写进内存 BIO，这里按记录边界切回成一个个 UDP 数据报。
 // 记录头有两种（DTLSPlaintext 和 DTLS 1.3 的 unified header），解析见 DtlsRecord.h。
 void WebRtcTransport::OnDtlsTransportSendData(const RTC::DtlsTransport *dtlsTransport, const uint8_t *data, size_t len) {
-    size_t offset = 0;
-    while (offset < len) {
-        auto remain = len - offset;
-        auto length = dtls_record_length(data + offset, remain);
-        if (length == 0 || length > remain) {
-            // 定不出记录边界：截断、带 connection_id、或首字节不是记录头。把剩下的整段当成
-            // 一个数据报发出去——按错误长度切会让对端收到残包，丢掉则会让握手直接卡死。
+    dtls_split_datagrams(data, len, [&](size_t offset, size_t length, bool fallback) {
+        if (fallback) {
+            // 定不出记录边界：截断、带 connection_id、或首字节不是记录头，剩下的整段作为一个数据报发出
             WarnL << getIdentifier() << " 无法解析 DTLS 记录边界, first_byte=0x" << std::hex
-                  << (int)data[offset] << std::dec << " offset=" << offset << " remain=" << remain
+                  << (int)data[offset] << std::dec << " offset=" << offset << " remain=" << length
                   << ", 整段作为一个数据报发出";
-            length = remain;
         }
         sendSockData((char *)data + offset, length);
-        offset += length;
-    }
+    });
 }
 
 void WebRtcTransport::OnDtlsTransportConnecting(const RTC::DtlsTransport *dtlsTransport) {

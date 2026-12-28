@@ -22,6 +22,8 @@ namespace mediakit {
 //   off: no RTSP player is asked for an account, from any address; playing falls
 //     through to the generic on_play hook, as upstream does without RTSP auth.
 // Any other value is rejected (startup fails). Publishing (ANNOUNCE) is not affected.
+// off also makes WebRTC play and talk refuse unmasked streams of kMaskedOnlyApp. WebRTC never asks for an account,
+// and on does not restrict it.
 // Trust boundary: off lets anyone who reaches the RTSP port play every stream,
 // live and replay, except that streams of kMaskedOnlyApp play masked only. Use it only where that is accepted (for example a device whose
 // RTSP port only its own LAN can reach).
@@ -29,6 +31,7 @@ namespace mediakit {
 //   on（默认，未设置或为空时也是）：与之前一样，用 rtsp.authFile 的账号（Digest），authFile 为空时由 on_rtsp_realm hook 决定。
 //   off：任何来源的 RTSP 播放都不要账号，转而走通用的 on_play hook，与上游未开 RTSP 鉴权时一致。
 // 其他取值启动失败。推流（ANNOUNCE）不受影响。
+// off 时 WebRTC 播放和对讲也拒绝 kMaskedOnlyApp 下没打码的流。WebRTC 一直不要账号，on 不限制它。
 // off 时能连到 RTSP 端口的人都能播放所有流（实时和回放），只有 kMaskedOnlyApp 下的流只能播打码的；只在接受这一点的场合使用。
 enum class RtspAuthMode { On, Off };
 
@@ -59,11 +62,12 @@ inline bool rtspDescribeAsksAccount(RtspAuthMode mode) {
 // without accounts nothing carries that limit, so the session itself applies it.
 // 外接设备的流所在的 app（tinynvr 的 media.zlm.ext_app，默认值相同），只能播打码的。要账号时靠 tinynvr 给的
 // 专用账号限制（app_users 的 mask_only）；不要账号时没有东西带这个限制，由会话自己检查。
+// Keep tinynvr's ext_app at this value with off. / off 时 tinynvr 的 ext_app 要保持这个值。
 constexpr const char *kMaskedOnlyApp = "ext";
 
-// Whether playing app is refused, at DESCRIBE and for WebRTC playback, which plays the RTSP source without an
-// account in either mode. masked_request is MaskRequest::parse(params).enabled.
-// 是否拒绝播放 app 下的流，用于 DESCRIBE 和 WebRTC 播放（它播的也是 RTSP 源，两种模式下都不要账号）；
+// Whether playing app is refused, at DESCRIBE and for WebRTC play and talk, which use the RTSP source
+// without an account in either mode. masked_request is MaskRequest::parse(params).enabled.
+// 是否拒绝播放 app 下的流，用于 DESCRIBE 以及 WebRTC 播放和对讲（用的也是 RTSP 源，两种模式下都不要账号）；
 // masked_request 即 MaskRequest::parse(params).enabled。
 inline bool rtspRefusesUnmasked(RtspAuthMode mode, const std::string &app, bool masked_request) {
     return mode == RtspAuthMode::Off && app == kMaskedOnlyApp && !masked_request;

@@ -1904,11 +1904,13 @@ void play_plugin(SocketHelper &sender, const WebRtcArgs &args, const onCreateWeb
 
     MediaInfo info(args["url"]);
     info.authorization = args["Authorization"].data();
-    // Same rule as an RTSP DESCRIBE. Playback only: talk is left alone.
-    // 和 RTSP 的 DESCRIBE 同一条规则；只管播放，不管对讲
-    if (std::is_same<Type, WebRtcPlayer>::value
-        && rtspRefusesUnmasked(rtspAuthMode(), info.app, MaskRequest::parse(info.params).enabled)) {
-        WarnL << "mask: unmasked webrtc play refused, app " << kMaskedOnlyApp << " plays masked (mask=true) only: " << info.shortUrl();
+    // Same rule as an RTSP DESCRIBE in ZLM_RTSP_AUTH_MODE=off. Talk too: it also sends the picture of the stream it
+    // talks to, some packets of it even when talk then fails because the stream is not an RTP (GB28181) one.
+    // 和 ZLM_RTSP_AUTH_MODE=off 时 RTSP 的 DESCRIBE 同一条规则。对讲也要查：它同样会发出对端流的画面，
+    // 对端不是 RTP（国标）流、对讲随后失败时，断开前也会发出几个包
+    if (rtspRefusesUnmasked(rtspAuthMode(), info.app, MaskRequest::parse(info.params).enabled)) {
+        WarnL << "mask: unmasked webrtc play or talk refused, app " << kMaskedOnlyApp << " plays masked (mask=true) only: " << info.shortUrl()
+              << ", peer " << sender.get_peer_ip() << ":" << sender.get_peer_port();
         cb(WebRtcException(SockException(Err_other, "stream not found")));
         return;
     }

@@ -1995,7 +1995,8 @@ void testRtspAuthOffExt(const string &path) {
             // 会话认第一个地址，后面的地址不起作用：放出来的只能是第一个地址的流
             // The session keeps its first url and ignores later ones: only that stream may come out
             CHECK_TRUE(string(first) != "ext/auth_off");
-            CHECK_TRUE(RtspTestClient::header(sdp, "Content-Base").find(string(first).substr(0, string(first).find('?'))) != string::npos);
+            auto first_path = string(first).substr(0, string(first).find('?'));
+            CHECK_TRUE(RtspTestClient::header(sdp, "Content-Base").find(first_path) != string::npos);
         } else {
             CHECK_TRUE(string(first) == "ext/auth_off");
         }

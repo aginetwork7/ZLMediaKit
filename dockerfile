@@ -133,6 +133,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         apt-get clean -y
 
 ENV TZ=Asia/Shanghai
+# MediaServer 静态链的 OpenSSL 是 --openssldir=${OPENSSL_PREFIX}/ssl 编的，默认 CA 路径在 runtime 镜像里不存在。
+# 指到 ca-certificates 装的系统信任库，出站 HTTPS（hook、拉流）和 /usr/local/bin/openssl 才能校验公网证书。
+# 发行版的 OpenSSL（ffmpeg 等）默认用的就是这两个路径，设了也不变。
+# The static OpenSSL's default CA paths live under ${OPENSSL_PREFIX}/ssl, which the runtime image lacks.
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_DIR=/etc/ssl/certs
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
         && echo $TZ > /etc/timezone && \
     mkdir -p /opt/media/bin/www /opt/media/conf /opt/media/bin/log

@@ -189,6 +189,37 @@ int main() {
         expect("peer close during handshake: reason says the peer closed", contains(reason, "closed"), reason);
     });
 
+    // ---- Client final flight lost ----
+    // OnTimer() ignores the timer once handshakeDone is set, and CheckStatus() stops it then. That is only safe
+    // while the client's handshake is not "done" before its final flight is acknowledged (DTLS 1.3: the server's
+    // ACK). Drop the client's final flight and every later server datagram: only the client's own retransmission
+    // timer can still complete the server side.
+    Peer client, server;
+    poller->sync([&]() {
+        client.transport = make_shared<DtlsTransport>(poller, &client);
+        server.transport = make_shared<DtlsTransport>(poller, &server);
+        server.transport->SetRemoteFingerprint(sha256Fingerprint(sha256Of(*client.transport)));
+        client.transport->SetRemoteFingerprint(sha256Fingerprint(sha256Of(*server.transport)));
+        server.transport->Run(DtlsTransport::Role::SERVER);
+        client.transport->Run(DtlsTransport::Role::CLIENT);
+        deliver(client, server);    // ClientHello
+        deliver(server, client);    // server flight; the client answers with its final flight
+        client.outgoing.clear();    // which is lost
+    });
+    for (int i = 0; i < 100 && !server.connected; ++i) {
+        this_thread::sleep_for(chrono::milliseconds(100));
+        poller->sync([&]() {
+            server.outgoing.clear();
+            deliver(client, server);
+        });
+    }
+    poller->sync([&]() {
+        expect("lost client final flight: client retransmits it and the server connects", server.connected,
+               server.transport->GetFailureReason());
+        client.transport = nullptr;
+        server.transport = nullptr;
+    });
+
     // ---- Handshake timeout ----
     Peer lonely;
     poller->sync([&]() {

@@ -56,6 +56,7 @@ int main() {
 #include "Player/ExtPlaybackProxy.h"
 #include "Poller/EventPoller.h"
 #include "Record/MP4Muxer.h"
+#include "Rtsp/RtspAuthMode.h"
 #include "Rtsp/RtspMediaSource.h"
 #include "Rtsp/RtspMuxer.h"
 #include "Rtsp/RtspPlayer.h"
@@ -1961,6 +1962,51 @@ void testRtspAppUsers(const string &path) {
     ::unlink(file.data());
 }
 
+// ZLM_RTSP_AUTH_MODE=off：都不要账号；ext 下的流不带有效的 mask=true 就按流不存在回复，其他 app 的原始画面照常。
+// 模式是全局的，结束前要改回 on
+// ZLM_RTSP_AUTH_MODE=off: no accounts; streams of ext are answered as missing unless the request asks for masking, while
+// other apps still play raw. The mode is global, so it is set back to on at the end
+void testRtspAuthOffExt(const string &path) {
+    ::setenv("ZLM_RTSP_AUTH_MODE", "off", 1);
+    loadRtspAuthMode();
+    auto server = make_shared<TcpServer>();
+    server->start<RtspSession>(0, "127.0.0.1");
+    auto base = "rtsp://127.0.0.1:" + to_string(server->getPort()) + "/";
+    FakeEngine engine(path, echoMasked);
+    TestSource live("live", "auth_off");
+    TestSource ext("ext", "auth_off");
+    CHECK_TRUE(waitUntil([&]() { return live.find() && ext.find(); }, 5000));
+    auto describe = [&](const string &url) {
+        RtspTestClient client(server->getPort());
+        return RtspTestClient::status(client.send("DESCRIBE", base + url, "Accept: application/sdp\r\n"));
+    };
+    CHECK_TRUE(describe("ext/auth_off?mask=true") == 200);
+    CHECK_TRUE(describe("ext/auth_off?Mask=1&fps=15") == 200);
+    for (auto url : { "ext/auth_off", "ext/auth_off?", "ext/auth_off?mask=", "ext/auth_off?mask=false", "ext/auth_off?mask=0", "ext/auth_off?fps=15",
+                      "ext/auth_off?x=mask=true", "ext/auth_off?mask=true&fps=9999", "/ext//auth_off", "ext/auth_off?vhost=__defaultVhost__" }) {
+        CHECK_TRUE(describe(url) == 404);
+    }
+    // 先用别的地址发 OPTIONS、再 DESCRIBE 原始地址，也不能绕过 / An OPTIONS for another url first is no way around it
+    for (auto first : { "ext/auth_off", "live/auth_off", "ext/auth_off?mask=true" }) {
+        RtspTestClient client(server->getPort());
+        CHECK_TRUE(RtspTestClient::status(client.send("OPTIONS", base + first, "")) == 200);
+        auto sdp = client.send("DESCRIBE", base + "ext/auth_off", "Accept: application/sdp\r\n");
+        if (RtspTestClient::status(sdp) == 200) {
+            // 会话认第一个地址，后面的地址不起作用：放出来的只能是第一个地址的流
+            // The session keeps its first url and ignores later ones: only that stream may come out
+            CHECK_TRUE(string(first) != "ext/auth_off");
+            auto first_path = string(first).substr(0, string(first).find('?'));
+            CHECK_TRUE(RtspTestClient::header(sdp, "Content-Base").find(first_path) != string::npos);
+        } else {
+            CHECK_TRUE(string(first) == "ext/auth_off");
+        }
+    }
+    // 盒子自己摄像头的原始画面不受影响 / This device's own cameras still play raw
+    CHECK_TRUE(describe("live/auth_off") == 200);
+    CHECK_TRUE(describe("live/auth_off?mask=true") == 200);
+    ::unsetenv("ZLM_RTSP_AUTH_MODE");
+    loadRtspAuthMode();
+}
 
 // 拉流代理的 no_redirect（Client::kNoRedirect）：源回 302 时按失败处理，不去连 Location；不带这个选项照常跟随跳转
 // A pull with no_redirect (Client::kNoRedirect) fails on a 302 from the source and never connects to its Location;
@@ -2739,6 +2785,7 @@ int main() {
     RUN_TEST(testReplayGap(poller, path));
     RUN_TEST(testRtspSession(path));
     RUN_TEST(testRtspAppUsers(path));
+    RUN_TEST(testRtspAuthOffExt(path));
     RUN_TEST(testNoRedirect(poller));
     RUN_TEST(testExtPlaybackRtsp(poller));
     RUN_TEST(testMaskedExtPlayback(poller, path));

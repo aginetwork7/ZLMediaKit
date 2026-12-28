@@ -26,6 +26,7 @@
 #include "Poller/EventPoller.h"
 #include "Common/config.h"
 #include "Rtsp/RtspSession.h"
+#include "Rtsp/RtspAuthMode.h"
 #include "Rtmp/RtmpSession.h"
 #include "Shell/ShellSession.h"
 #include "Http/WebSocketSession.h"
@@ -564,7 +565,22 @@ int start_main(int argc,char *argv[]) {
         uint16_t srtPort = mINI::Instance()[SRT::kPort];
 #endif //defined(ENABLE_SRT)
 
-        installWebApi();
+        try {
+            // Read ZLM_API_AUTH_MODE and ZLM_RTSP_AUTH_MODE; both throw on an invalid value:
+            // log why and exit instead of letting the exception reach std::terminate unlogged.
+            loadRtspAuthMode();
+            installWebApi();
+        } catch (std::exception &ex) {
+            ErrorL << "Startup failed: " << ex.what();
+            std::cerr << "Startup failed: " << ex.what() << std::endl;
+            sleep(1);
+#if !defined(_WIN32)
+            if (pid != getpid() && kill_parent_if_failed) {
+                kill(pid, SIGINT);
+            }
+#endif
+            return -1;
+        }
 #if defined(ENABLE_MP4)
         MP4Recorder::recoverOrphanRecordings();
 #endif

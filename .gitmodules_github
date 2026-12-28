@@ -1,3 +1,6 @@
+# ZLToolKit 临时指向 aginetwork7 的 fork：上游 SSLUtil.cpp 在 OpenSSL 4.x 上编不过（X509_get_subject_name
+# 从 4.0 起返回 const），fork 只多了这一处 const_cast。上游 https://github.com/ZLMediaKit/ZLToolKit/pull/306
+# 合入后切回上游，.gitmodules 和 .gitmodules_github 两个文件一起改，子模块指针跟上游走。
 [submodule "ZLToolKit"]
 	path = 3rdpart/ZLToolKit
 	url = https://github.com/aginetwork7/ZLToolKit.git

@@ -29,15 +29,20 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # OpenSSL 自己编，静态链进 MediaServer。
 # 为什么不用发行版的：ubuntu:24.04 带的是 OpenSSL 3.0.13，TLS 默认组表里没有 X25519MLKEM768
 # ——混合后量子密钥交换是从 3.5.0 才进默认组表的。ZLM 和 ZLToolKit 都不调用
-# SSL_CTX_set1_groups_list / set1_curves_list，组表完全跟链进去的 OpenSSL 走，所以换库即可，
-# 代码一行不用改。
+# SSL_CTX_set1_groups_list / set1_curves_list，组表完全跟链进去的 OpenSSL 走，所以单就 TLS 拿到
+# X25519MLKEM768 这一点，换库即可。但跨大版本升级不只是改版本号：换到 4.x 时要改 4.x 的 const X509_NAME
+# （webrtc/DtlsTransport.cpp 和 ZLToolKit 的 SSLUtil.cpp），DTLS 1.3 的记录头要靠 webrtc/DtlsRecord.h 切包。
 #
 # 默认 4.1.1：设备和云端用同一个镜像（主人 12-18 定）。DTLS 1.3 只有 OpenSSL 4.1.0+ 才有，
 # 云端 SFU 要靠它；设备那份虽然用不上 DTLS（config.media.ini 里 [rtc] port/tcpPort 都是 0），
 # 但同一个镜像省掉一条构建线和一份安全更新。
 #
 # 4.1 不是 LTS，官方支持到 2027-11-23（对照 3.5 LTS 到 2030-04-08），到期前必须跟一个大版本。
-# 这件事要有人盯着，不能等它过期。
+# 这件事要有人盯着，不能等它过期。还没有单独的跟进单，ET-391 合入前要建好并写在这里。
+#
+# 待办（ET-391）：4.1.1 受 OpenSSL 2026-12-22 公告的 CVE-2026-95690（DTLS 握手重组内存过大）、
+# CVE-2026-120664、CVE-2026-121481 影响（都是 Low），合入前要升到 4.1.2 或更新，按 ET-391 的决定
+# 在合并、发正式版时一起换。改法见下一段，CI 的 4.1 两档直接读这里的默认值。
 #
 # OPENSSL_VERSION 和 OPENSSL_SHA256 必须成对修改：校验和是按版本固定的，只改一个会在
 # sha256sum -c 这一步直接失败。校验和取自官方 release 的 openssl-<版本>.tar.gz.sha256。

@@ -61,8 +61,10 @@ inline bool rtspDescribeAsksAccount(RtspAuthMode mode) {
 // 专用账号限制（app_users 的 mask_only）；不要账号时没有东西带这个限制，由会话自己检查。
 constexpr const char *kMaskedOnlyApp = "ext";
 
-// Whether DESCRIBE refuses to play app. masked_request is MaskRequest::parse(params).enabled.
-// DESCRIBE 是否拒绝播放 app 下的流；masked_request 即 MaskRequest::parse(params).enabled。
+// Whether playing app is refused, at DESCRIBE and for WebRTC playback, which plays the RTSP source without an
+// account in either mode. masked_request is MaskRequest::parse(params).enabled.
+// 是否拒绝播放 app 下的流，用于 DESCRIBE 和 WebRTC 播放（它播的也是 RTSP 源，两种模式下都不要账号）；
+// masked_request 即 MaskRequest::parse(params).enabled。
 inline bool rtspRefusesUnmasked(RtspAuthMode mode, const std::string &app, bool masked_request) {
     return mode == RtspAuthMode::Off && app == kMaskedOnlyApp && !masked_request;
 }
@@ -73,6 +75,9 @@ inline bool rtspRefusesUnmasked(RtspAuthMode mode, const std::string &app, bool 
 // the C API's mk_rtsp_server_start, do not read the variable and stay on "on"
 // unless they call this themselves.
 void loadRtspAuthMode();
+
+// The mode loadRtspAuthMode() read; kDefaultRtspAuthMode before it runs. / loadRtspAuthMode() 读到的模式，之前为默认值。
+RtspAuthMode rtspAuthMode();
 
 } // namespace mediakit
 

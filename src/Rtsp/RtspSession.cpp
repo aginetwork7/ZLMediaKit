@@ -615,6 +615,10 @@ void RtspSession::emitOnPlay(){
 // ZLM_RTSP_AUTH_MODE, see RtspAuthMode.h. Set once by loadRtspAuthMode() before the RTSP servers start.
 static RtspAuthMode s_rtsp_auth_mode = kDefaultRtspAuthMode;
 
+RtspAuthMode rtspAuthMode() {
+    return s_rtsp_auth_mode;
+}
+
 void loadRtspAuthMode() {
     s_rtsp_auth_mode = parseRtspAuthMode(std::getenv("ZLM_RTSP_AUTH_MODE"));
     if (s_rtsp_auth_mode == RtspAuthMode::Off) {

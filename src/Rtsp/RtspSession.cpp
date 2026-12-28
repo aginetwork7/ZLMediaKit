@@ -618,7 +618,8 @@ static RtspAuthMode s_rtsp_auth_mode = kDefaultRtspAuthMode;
 void loadRtspAuthMode() {
     s_rtsp_auth_mode = parseRtspAuthMode(std::getenv("ZLM_RTSP_AUTH_MODE"));
     if (s_rtsp_auth_mode == RtspAuthMode::Off) {
-        WarnL << "ZLM_RTSP_AUTH_MODE=off: RTSP players are asked for no account; anyone who reaches the RTSP port can play every stream";
+        WarnL << "ZLM_RTSP_AUTH_MODE=off: RTSP players are asked for no account; anyone who reaches the RTSP port can play every stream (app "
+              << kMaskedOnlyApp << ": masked only)";
     } else {
         InfoL << "ZLM_RTSP_AUTH_MODE=on: RTSP players log in as before (rtsp.authFile or the on_rtsp_realm hook)";
     }
@@ -626,6 +627,14 @@ void loadRtspAuthMode() {
 
 void RtspSession::handleReq_Describe(const Parser &parser) {
     if (!rtspDescribeAsksAccount(s_rtsp_auth_mode)) {
+        if (rtspRefusesUnmasked(s_rtsp_auth_mode, _media_info.app, MaskRequest::parse(_media_info.params).enabled)) {
+            // Answered as a missing stream, like every refused masked play (findAsync_l); the cause goes to the log
+            // 和其他被拒的打码播放一样按“流不存在”回复（findAsync_l），原因记在日志里
+            WarnP(this) << "mask: unmasked play refused, app " << kMaskedOnlyApp << " plays masked (mask=true) only: " << _media_info.shortUrl();
+            send_StreamNotFound();
+            shutdown(SockException(Err_shutdown, "unmasked play refused"));
+            return;
+        }
         // No RTSP account asked: go on to the generic play check (on_play), as upstream does without RTSP auth.
         // 不要 RTSP 账号：直接走通用播放鉴权（on_play），与上游未开 RTSP 鉴权时一致。
         emitOnPlay();

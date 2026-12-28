@@ -38,6 +38,12 @@ int main() {
     expect(parseRtspAuthMode("") == RtspAuthMode::On, "empty means on");
     expect(parseRtspAuthMode("on") == RtspAuthMode::On, "on");
     expect(parseRtspAuthMode("off") == RtspAuthMode::Off, "off");
+    // External devices' streams play masked only when no account can carry that limit.
+    expect(rtspRefusesUnmasked(RtspAuthMode::Off, "ext", false), "off refuses unmasked ext");
+    expect(!rtspRefusesUnmasked(RtspAuthMode::Off, "ext", true), "off plays masked ext");
+    expect(!rtspRefusesUnmasked(RtspAuthMode::Off, "live", false), "off plays unmasked live");
+    expect(!rtspRefusesUnmasked(RtspAuthMode::Off, "replay", false), "off plays unmasked replay");
+    expect(!rtspRefusesUnmasked(RtspAuthMode::On, "ext", false), "on leaves ext to the account");
     // loopback is an API mode only: RTSP has no such mode, so it must not pass silently.
     for (const char *bad : {"OFF", "Off", "ON", "loopback", "true", "false", "0", "1", " off", "off ", "on "}) {
         bool threw = false;

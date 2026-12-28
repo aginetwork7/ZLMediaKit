@@ -66,12 +66,14 @@ static DtlsTransport::Fingerprint sha256Fingerprint(const string &value) {
 }
 
 struct Peer : public DtlsTransport::Listener {
-    shared_ptr<DtlsTransport> transport;
     vector<vector<uint8_t>> outgoing;
     atomic<bool> connected { false };
     atomic<bool> failed { false };
     atomic<bool> closed { false };
     string remote_cert;
+    // Keep last, so it is destroyed first: ~DtlsTransport() of a connected peer sends close_notify
+    // through this listener, which writes to the members above.
+    shared_ptr<DtlsTransport> transport;
 
     void OnDtlsTransportConnecting(const DtlsTransport *) override {}
     void OnDtlsTransportConnected(const DtlsTransport *, RTC::SrtpSession::CryptoSuite, uint8_t *, size_t, uint8_t *, size_t,

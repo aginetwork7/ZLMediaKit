@@ -107,6 +107,41 @@ static void pump(Peer &a, Peer &b) {
     }
 }
 
+// ClientHello datagrams from a bare OpenSSL DTLS client (not a DtlsTransport), so the test can choose the
+// signature_algorithms the client offers. DtlsTransport keeps its SSL private and this needs no product seam.
+static vector<vector<uint8_t>> clientHello(const char *sigalgs, string &error) {
+    vector<vector<uint8_t>> out;
+    SSL_CTX *ctx = SSL_CTX_new(DTLS_method());
+    SSL *ssl = ctx ? SSL_new(ctx) : nullptr;
+    if (!ssl) {
+        error = "SSL_CTX_new / SSL_new failed";
+    } else if (SSL_set1_sigalgs_list(ssl, sigalgs) != 1) {
+        error = string("SSL_set1_sigalgs_list(") + sigalgs + ") failed";
+    } else {
+        BIO *wbio = BIO_new(BIO_s_mem());
+        SSL_set_bio(ssl, BIO_new(BIO_s_mem()), wbio);
+        // Same MTU handling as DtlsTransport: a memory BIO cannot report one.
+        SSL_set_options(ssl, SSL_OP_NO_QUERY_MTU);
+        SSL_set_mtu(ssl, 1350);
+        DTLS_set_link_mtu(ssl, 1350);
+        SSL_set_connect_state(ssl);
+        SSL_do_handshake(ssl);
+        char *data = nullptr;
+        long len = BIO_get_mem_data(wbio, &data);
+        if (len > 0) {
+            auto *bytes = reinterpret_cast<const uint8_t *>(data);
+            dtls_split_datagrams(bytes, (size_t)len, [&](size_t offset, size_t length, bool) {
+                out.emplace_back(bytes + offset, bytes + offset + length);
+            });
+        } else {
+            error = "the client wrote no ClientHello";
+        }
+    }
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return out;
+}
+
 static void connect(Peer &client, Peer &server, const string &client_fp_for_server, const string &server_fp_for_client) {
     server.transport->SetRemoteFingerprint(sha256Fingerprint(client_fp_for_server));
     client.transport->SetRemoteFingerprint(sha256Fingerprint(server_fp_for_client));
@@ -187,6 +222,52 @@ int main() {
         auto &reason = server.transport->GetFailureReason();
         expect("peer close during handshake: server failed", server.failed);
         expect("peer close during handshake: reason says the peer closed", contains(reason, "closed"), reason);
+    });
+
+    // ---- dtls_cert=mldsa87 with a peer that cannot use ML-DSA-87 ----
+    // The server must fail the handshake and the reason must say why, because WebRtcTransport logs it as the hint
+    // to retry without dtls_cert=mldsa87. The same bare client with ML-DSA-87 in its list is the control: it must
+    // not fail, so the assertion is about the signature algorithms and not about the bare client.
+    poller->sync([&]() {
+        Peer probe;
+        probe.transport = make_shared<DtlsTransport>(poller, &probe, true);
+        bool mldsa = probe.transport->UsesMldsa87();
+        probe.transport = nullptr;
+        if (!mldsa) {
+            cout << "skip: no ML-DSA-87 certificate in this build (needs OpenSSL >= 4.1.0 for DTLS 1.3), "
+                    "so a peer without ML-DSA is not rejected" << endl;
+            return;
+        }
+        struct Case {
+            const char *name;
+            const char *sigalgs;
+            bool must_fail;
+        };
+        const Case cases[] = {
+            { "client without ML-DSA-87", "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:ed25519", true },
+            { "client with ML-DSA-87 (control)", "mldsa87:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:ed25519", false },
+        };
+        for (auto &c : cases) {
+            string name = string("mldsa87 server, ") + c.name;
+            string error;
+            auto hello = clientHello(c.sigalgs, error);
+            expect(name + ": bare client built its ClientHello", error.empty() && !hello.empty(), error);
+            Peer server;
+            server.transport = make_shared<DtlsTransport>(poller, &server, true);
+            server.transport->SetRemoteFingerprint(sha256Fingerprint(string(95, 'A')));
+            server.transport->Run(DtlsTransport::Role::SERVER);
+            for (auto &datagram : hello) {
+                server.transport->ProcessDtlsData(datagram.data(), datagram.size());
+            }
+            auto &reason = server.transport->GetFailureReason();
+            if (c.must_fail) {
+                expect(name + ": server failed", server.failed);
+                expect(name + ": reason names the signature algorithm", contains(reason, "no suitable signature algorithm"), reason);
+            } else {
+                expect(name + ": server did not fail", !server.failed, reason);
+                expect(name + ": server answered with its flight", !server.outgoing.empty());
+            }
+        }
     });
 
     // ---- Client final flight lost ----

@@ -23,11 +23,11 @@ ARG OPENSSL_PREFIX=/usr/local/openssl
 RUN apt-get update && \
     DEBIAN_FRONTEND="noninteractive" apt-get install -y --no-install-recommends wget && \
     cd /tmp && \
-    wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \
+    wget -nv "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \
     echo "${OPENSSL_SHA256}  openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c - && \
     tar xf "openssl-${OPENSSL_VERSION}.tar.gz" && \
     cd "openssl-${OPENSSL_VERSION}" && \
-    ./config --prefix=${OPENSSL_PREFIX} --openssldir=${OPENSSL_PREFIX}/ssl --libdir=lib no-shared no-docs && \
+    ./config --prefix=${OPENSSL_PREFIX} --openssldir=${OPENSSL_PREFIX}/ssl --libdir=lib no-shared no-docs no-tests && \
     make -j $(nproc) && \
     make install_sw && \
     cd /tmp && rm -rf "openssl-${OPENSSL_VERSION}" "openssl-${OPENSSL_VERSION}.tar.gz" && \

@@ -47,16 +47,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # 这条退路在 CI 的 build-pr 矩阵里一直编着，不会烂掉。
 #
 # --libdir=lib：OpenSSL 在部分 Linux 目标上会自己选 lib64，写死成 lib 才能让下面的
-# --with-openssl-dir 和 OPENSSL_ROOT_DIR 都找得到。
+# --with-openssl-dir 和 OPENSSL_ROOT_DIR 都找得到。no-tests：测试程序 make install_sw 不装，编了白编。
 ARG OPENSSL_VERSION=4.1.1
 ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
 ARG OPENSSL_PREFIX=/usr/local/openssl
 RUN cd /tmp && \
-    wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \
+    wget -nv "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \
     echo "${OPENSSL_SHA256}  openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c - && \
     tar xf "openssl-${OPENSSL_VERSION}.tar.gz" && \
     cd "openssl-${OPENSSL_VERSION}" && \
-    ./config --prefix=${OPENSSL_PREFIX} --openssldir=${OPENSSL_PREFIX}/ssl --libdir=lib no-shared no-docs && \
+    ./config --prefix=${OPENSSL_PREFIX} --openssldir=${OPENSSL_PREFIX}/ssl --libdir=lib no-shared no-docs no-tests && \
     make -j $(nproc) && \
     make install_sw && \
     cd /tmp && rm -rf "openssl-${OPENSSL_VERSION}" "openssl-${OPENSSL_VERSION}.tar.gz" && \

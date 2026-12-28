@@ -5,9 +5,13 @@
  * 在 DTLS 1.2 下正确，但读不懂 DTLS 1.3 加密记录的 unified header（RFC 9147 §4），
  * 会按垃圾长度切包，握手直接卡死。下面的 1.3 用例就是钉住这一条。
  *
- * 用例里的记录长度序列不是编的，是 2026-12-18 用 OpenSSL 4.1.1 照 ZLM 的内存 BIO 写法
- * 实握一次抓下来的（~/pqc-bench/dtls13-probe/raw/01-default.txt）。载荷内容不影响解析，
- * 这里填 0。
+ * 用例里的记录长度序列不是编的，是 2026-12-18 用 OpenSSL 4.1.1 照 ZLM 的写法（SSL_new + 两个
+ * 内存 BIO、MTU 1350、不设 groups / max-version）在本机实握一次、按记录头逐条记下来的。
+ * 原始抓包不在仓库里；要重抓，照这个写法起一对 OpenSSL 4.1.1 的客户端 / 服务端，打印每次排空
+ * 内存 BIO 时各条记录的长度即可。载荷内容不影响解析，这里填 0。
+ * The record lengths come from one real OpenSSL 4.1.1 handshake (2026-12-18) using ZLM's setup:
+ * SSL_new with two memory BIOs, MTU 1350, default groups and versions. The raw capture is not in the
+ * repository; to redo it, run such a client/server pair and print each record length per BIO drain.
  *
  * 退出码非 0 表示有用例失败。
  */
@@ -59,20 +63,10 @@ static void append(vector<uint8_t> &dst, const vector<uint8_t> &src) {
     dst.insert(dst.end(), src.begin(), src.end());
 }
 
-// 复刻 WebRtcTransport::OnDtlsTransportSendData 的切包循环，返回切出来的每个数据报大小。
-// 口径必须和那边一致：定不出边界时把剩下的整段当成一个数据报。
+// 走 WebRtcTransport::OnDtlsTransportSendData 用的同一个 dtls_split_datagrams，返回切出来的每个数据报大小
 static vector<size_t> split(const vector<uint8_t> &buf) {
     vector<size_t> out;
-    size_t offset = 0;
-    while (offset < buf.size()) {
-        size_t remain = buf.size() - offset;
-        size_t length = dtls_record_length(buf.data() + offset, remain);
-        if (length == 0 || length > remain) {
-            length = remain;
-        }
-        out.push_back(length);
-        offset += length;
-    }
+    dtls_split_datagrams(buf.data(), buf.size(), [&](size_t, size_t length, bool) { out.push_back(length); });
     return out;
 }
 
@@ -107,15 +101,30 @@ int main() {
         expectEq("明文 content_type 下边界", dtls_record_length(r.data(), r.size()), 14);
     }
     {
-        auto r = plaintextRecord(DTLS_CONTENT_TYPE_MAX, 8);      // ack
-        expectEq("明文 content_type 上边界", dtls_record_length(r.data(), r.size()), 21);
+        auto r = plaintextRecord(24, 8);                         // heartbeat
+        expectEq("明文 heartbeat(24)", dtls_record_length(r.data(), r.size()), 21);
     }
     {
-        // 19 和 26 都在 DTLSPlaintext 的 ContentType 范围外，也不是 unified header 前缀
+        auto r = plaintextRecord(DTLS_CONTENT_TYPE_MAX, 8);      // ack(26)，RFC 9147 §7
+        expectEq("明文 ack(26)", dtls_record_length(r.data(), r.size()), 21);
+    }
+    {
+        // tls12_cid(25)：长度字段前有 connection_id，13 字节头对它不成立，定不出边界
+        auto r = plaintextRecord(DTLS_CONTENT_TYPE_TLS12_CID, 8);
+        expectEq("tls12_cid(25) 不认", dtls_record_length(r.data(), r.size()), 0);
+    }
+    {
+        // 19 和 27 都在 DTLSPlaintext 的 ContentType 范围外，也不是 unified header 前缀
         auto r = plaintextRecord(19, 8);
         expectEq("content_type 19 不认", dtls_record_length(r.data(), r.size()), 0);
-        r = plaintextRecord(26, 8);
-        expectEq("content_type 26 不认", dtls_record_length(r.data(), r.size()), 0);
+        r = plaintextRecord(27, 8);
+        expectEq("content_type 27 不认", dtls_record_length(r.data(), r.size()), 0);
+    }
+    {
+        // 头完整、载荷被截断：返回声明长度，比 len 大，调用方要自己兜
+        auto r = plaintextRecord(22, 100);
+        r.resize(50);
+        expectEq("明文载荷被截断 返回声明长度", dtls_record_length(r.data(), r.size()), 113);
     }
     {
         auto r = plaintextRecord(22, 100);
@@ -200,6 +209,49 @@ int main() {
         append(flight, plaintextRecord(21, 2));                 // alert
         append(flight, unifiedRecord(0x24, 30));
         expectSplit("明文密文交替", flight, { 25, 15, 34 });
+    }
+    // 明文 ACK 后面还跟着记录时要能切开（见 DtlsRecord.h：DTLS 1.3 客户端可能在 epoch 0 发明文 ACK）
+    {
+        vector<uint8_t> flight;
+        append(flight, plaintextRecord(26, 10));                // 23
+        append(flight, unifiedRecord(0x2e, 40));                // 45
+        expectSplit("明文 ACK 后跟密文", flight, { 23, 45 });
+    }
+
+    // ---- 整程切包：定不出边界时，剩下的整段作为一个数据报 ----
+    {
+        vector<uint8_t> flight;
+        append(flight, plaintextRecord(22, 40));                // 53
+        append(flight, unifiedRecord(0x2e, 67));                // 72
+        flight.resize(flight.size() - 10);                      // 头完整、载荷被截断：声明长度 > 剩余
+        expectSplit("载荷被截断", flight, { 53, 62 });
+    }
+    {
+        vector<uint8_t> flight;
+        append(flight, plaintextRecord(22, 40));                // 53
+        append(flight, unifiedRecord(0x3e, 67));                // 72，带 connection_id
+        append(flight, plaintextRecord(22, 40));                // 定不出边界之后不再往下切
+        expectSplit("后续记录带 connection_id", flight, { 53, 72 + 53 });
+    }
+    {
+        vector<uint8_t> flight;
+        append(flight, plaintextRecord(22, 40));                // 53
+        append(flight, vector<uint8_t>(3, 0x40));               // 首字节不是记录头
+        expectSplit("后续字节不是记录头", flight, { 53, 3 });
+    }
+    {
+        vector<size_t> offsets;
+        vector<bool> fallbacks;
+        vector<uint8_t> flight;
+        append(flight, plaintextRecord(22, 40));                // 53
+        append(flight, vector<uint8_t>(3, 0x40));
+        dtls_split_datagrams(flight.data(), flight.size(), [&](size_t offset, size_t, bool fallback) {
+            offsets.push_back(offset);
+            fallbacks.push_back(fallback);
+        });
+        expectEq("兜底 回调次数", offsets.size(), 2);
+        expectEq("兜底 第二个数据报的 offset", offsets.size() == 2 ? offsets[1] : 0, 53);
+        expectEq("兜底 只有第二个数据报标 fallback", fallbacks.size() == 2 && !fallbacks[0] && fallbacks[1], 1);
     }
 
     if (s_failed) {

@@ -110,18 +110,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 设备镜像（MEDIA_CONFIG_TYPE=media）：OpenSSL 3.5 LTS，官方支持到 2030-04-08
+          # 退路：OpenSSL 3.5 LTS，官方支持到 2030-04-08。发布镜像（设备和云端共用）默认是 dockerfile 里的 4.1，
+          # 这一档只保证 4.1 出问题时换回 3.5 的那条路编得过、跑得起来，不是哪个部署在用的版本。
+          # 只有这一档显式传版本参数。
           - name: openssl-3.5-lts
             runner: ubuntu-24.04-arm
             platform: linux/arm64
             openssl_version: "3.5.10"
             openssl_sha256: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
-          # 云端 SFU 镜像：OpenSSL 4.1，DTLS 1.3 只有 4.1.0+ 才有。4.1 不是 LTS，支持到 2027-11-23
+          # 发布用的版本：设备和云端共用一个镜像，OpenSSL 用 dockerfile 的 ARG 默认值（4.1，DTLS 1.3 只有 4.1.0+
+          # 才有；4.1 不是 LTS，支持到 2027-11-23）。4.1 两档不写版本，下面从 dockerfile 读，和 tag 发版编的是同一个版本。
           - name: openssl-4.1
             runner: ubuntu-24.04-arm
             platform: linux/arm64
-            openssl_version: "4.1.1"
-            openssl_sha256: "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
           # 发版 manifest 现在同时出 arm64 和 amd64（云端 SFU 跑在 x86 上），所以 amd64 这一档也要
           # 在 PR 上编一遍，证明自编 OpenSSL 的静态链接在 amd64 上同样成立。
           # 用原生 x64 runner 而不是 arm runner 上的 QEMU：QEMU 下编 OpenSSL + ZLM 慢得多，
@@ -129,8 +130,6 @@ jobs:
           - name: openssl-4.1-amd64
             runner: ubuntu-24.04
             platform: linux/amd64
-            openssl_version: "4.1.1"
-            openssl_sha256: "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 
     steps:
       - name: Checkout repository
@@ -138,6 +137,22 @@ jobs:
 
       - name: 下载submodule源码
         run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
+
+      # 矩阵没写版本的档（发布用的 4.1）从 dockerfile 的 ARG 默认值读版本和校验和，版本只在 dockerfile 里写一次：
+      # 只改 dockerfile 时 PR 编的就是新版本，不会出现 PR 验旧版本、tag 发新版本的情况。
+      - name: OpenSSL 版本
+        run: |
+          set -eu
+          version="${{ matrix.openssl_version }}"
+          sha256="${{ matrix.openssl_sha256 }}"
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^ARG OPENSSL_VERSION=//p' dockerfile)
+            sha256=$(sed -n 's/^ARG OPENSSL_SHA256=//p' dockerfile)
+          fi
+          test -n "$version" && test -n "$sha256"
+          echo "OPENSSL_VERSION=$version" >> "$GITHUB_ENV"
+          echo "OPENSSL_SHA256=$sha256" >> "$GITHUB_ENV"
+          echo "OpenSSL $version"
 
       # DTLS 记录切分的回归测试。没有任何外部依赖，直接编直接跑，几秒钟出结果。
       - name: DTLS 记录切分单元测试
@@ -156,13 +171,46 @@ jobs:
           tags: zlmediakit:pr-${{ matrix.name }}
           build-args: |
             MODEL=Release
-            OPENSSL_VERSION=${{ matrix.openssl_version }}
-            OPENSSL_SHA256=${{ matrix.openssl_sha256 }}
-          # 只读发布构建的缓存，不回写：PR 不该污染发布用的 buildcache。
-          # scope 名字里的 arm64 是历史遗留，发版 job 现在往同一个 scope 里写两个架构的层；
-          # 在带 amd64 的发版跑过一次之前，amd64 这一档拿不到缓存，会整个重编。
-          cache-from: type=gha,scope=zlm-linux-arm64-release
+            OPENSSL_VERSION=${{ env.OPENSSL_VERSION }}
+            OPENSSL_SHA256=${{ env.OPENSSL_SHA256 }}
+          # GHA 缓存按 ref 隔离：发版 job 只在 tag 上跑，它写的缓存 PR 读不到，所以每一档用自己的 scope 读写。
+          # PR 写的缓存只在这个 PR 的 ref 下可见，发版 job 读不到，不会影响发版产物。
+          cache-from: type=gha,scope=zlm-pr-${{ matrix.name }}
+          cache-to: type=gha,scope=zlm-pr-${{ matrix.name }},mode=max
           platforms: ${{ matrix.platform }}
+
+      # DtlsTransport 的回归测试（按会话选证书、失败原因、握手超时）要链镜像里那份 OpenSSL，所以导出 dockerfile
+      # 的 build 阶段在里面编。参数和上一步相同，同一个 builder 刚编过，层全部命中缓存，只多一次导出。
+      - name: Build stage image for the DtlsTransport test (${{ matrix.name }})
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a
+        with:
+          context: .
+          file: ./dockerfile
+          target: build
+          push: false
+          load: true
+          tags: zlmediakit-build:pr-${{ matrix.name }}
+          build-args: |
+            MODEL=Release
+            OPENSSL_VERSION=${{ env.OPENSSL_VERSION }}
+            OPENSSL_SHA256=${{ env.OPENSSL_SHA256 }}
+          cache-from: type=gha,scope=zlm-pr-${{ matrix.name }}
+          platforms: ${{ matrix.platform }}
+
+      # ZLToolKit 用它自己的 CMake 单独编成静态库，测试和 MediaServer 一样静态链镜像里那份 OpenSSL。
+      # 4.1 两档跑 DTLS 1.3 + ML-DSA-87 的分支，3.5 那档跑落回传统证书的分支。
+      # 握手超时那个用例要等 OpenSSL 放弃重传，约 35 秒。
+      - name: DtlsTransport 单元测试
+        run: |
+          docker run --rm -v "$PWD:/src:ro" zlmediakit-build:pr-${{ matrix.name }} bash -euxc '
+            cmake -S /src/3rdpart/ZLToolKit -B /tmp/zltk -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+              -DOPENSSL_ROOT_DIR=/usr/local/openssl -DOPENSSL_USE_STATIC_LIBS=TRUE
+            cmake --build /tmp/zltk --target ZLToolKit -j "$(nproc)"
+            g++ -std=c++11 -DENABLE_OPENSSL -I/src/webrtc -I/src/3rdpart/ZLToolKit/src -I/usr/local/openssl/include \
+              /src/tests/test_dtls_transport.cpp /src/webrtc/DtlsTransport.cpp \
+              /tmp/zltk/lib/libZLToolKit.a /usr/local/openssl/lib/libssl.a /usr/local/openssl/lib/libcrypto.a \
+              -lpthread -ldl -o /tmp/test_dtls_transport
+            /tmp/test_dtls_transport'
 
       # --entrypoint 不能省：镜像的 ENTRYPOINT 是 docker-entrypoint.sh，不加的话
       # "openssl version" 会被当成 MediaServer 的参数传进去，脚本先因为缺环境变量退出
@@ -171,7 +219,7 @@ jobs:
           set -eux
           got=$(docker run --rm --entrypoint openssl zlmediakit:pr-${{ matrix.name }} version)
           echo "$got"
-          echo "$got" | grep -q "OpenSSL ${{ matrix.openssl_version }} "
+          echo "$got" | grep -q "OpenSSL ${OPENSSL_VERSION} "
 
       # 起一个 media 配置的容器（sslport=8449），用镜像自带的 openssl 当客户端去握手。
       # 客户端必须用镜像里那个：runner 自带的是 OpenSSL 3.0.x，根本不认 X25519MLKEM768。
@@ -240,7 +288,7 @@ jobs:
           set -eux
           docker logs zlm-verify-sfu-${{ matrix.name }} > sfu-certs.log 2>&1
           grep -q "DTLS certificate ready: classic" sfu-certs.log
-          case "${{ matrix.openssl_version }}" in
+          case "${OPENSSL_VERSION}" in
             4.*) grep -q "DTLS certificate ready: ML-DSA-87" sfu-certs.log ;;
             *) grep -q "No ML-DSA-87 DTLS certificate" sfu-certs.log ;;
           esac

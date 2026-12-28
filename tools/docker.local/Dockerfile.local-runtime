@@ -15,6 +15,10 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 ENV TZ=Asia/Shanghai
+# MediaServer statically links an OpenSSL whose default CA paths are under /usr/local/openssl/ssl, absent here;
+# point it at the ca-certificates store (same as the production dockerfile).
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_DIR=/etc/ssl/certs
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && \
     echo $TZ > /etc/timezone && \
     mkdir -p /opt/media/bin/www /opt/media/bin/www/record /opt/media/conf /opt/media/bin/log /opt/media/auth

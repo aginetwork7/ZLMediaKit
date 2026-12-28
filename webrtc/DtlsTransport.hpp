@@ -180,15 +180,19 @@ namespace RTC
         static std::vector<SrtpCryptoSuiteMapEntry> srtpCryptoSuites;
 
     public:
-        // mldsa87：这个会话用只挂 ML-DSA-87 证书的 SSL_CTX（URL 带 dtls_cert=mldsa87）。
-        // 进程里没有 ML-DSA 证书时落回传统证书，用 UsesMldsa87() 看实际用的是哪张。
-        // mldsa87: use the ML-DSA-87-only SSL_CTX for this session; falls back to the classic one when
-        // the process has no ML-DSA certificate (UsesMldsa87() tells which one is in use).
-        DtlsTransport(toolkit::EventPoller::Ptr poller, Listener* listener, bool mldsa87 = false);
+        // preferMldsa87：这个会话想用只挂 ML-DSA-87 证书的 SSL_CTX（URL 带 dtls_cert=mldsa87）。只是偏好：
+        // 进程里没有 ML-DSA 证书时落回传统证书，实际用的是哪张要看 UsesMldsa87()。
+        // preferMldsa87: prefer the ML-DSA-87-only SSL_CTX for this session. Only a preference: it falls back to
+        // the classic one when the process has no ML-DSA certificate; UsesMldsa87() tells which one is in use.
+        DtlsTransport(toolkit::EventPoller::Ptr poller, Listener* listener, bool preferMldsa87 = false);
         ~DtlsTransport();
 
-        // 进程启动时调一次：两张 DTLS 证书（传统 / ML-DSA-87）现生成，不等第一个会话。
-        // Called once at startup so both DTLS certificates exist before the first session.
+        // 进程启动时调一次，不等第一个会话就备好 DTLS 证书。必须在 -s 证书加载完之后调：传统那张优先用 -s 的证书，
+        // 没有才现生成，选定后整个进程不再变。ML-DSA-87 那张生成不了时（例如 OpenSSL 没有 DTLS 1.3）只打日志，
+        // 带 dtls_cert=mldsa87 的会话落回传统证书。
+        // Called once at startup to prepare the DTLS certificates before the first session. Call it after the -s
+        // certificates are loaded: the classic one prefers them, is generated otherwise, and is then fixed for the
+        // process lifetime. If ML-DSA-87 generation fails, it only logs and flagged sessions fall back to classic.
         static void CreateCertificates();
 
     public:
@@ -202,8 +206,10 @@ namespace RTC
         {
             return env->mldsa87;
         }
-        // 最近一次握手失败时 OpenSSL 给的原因（例如 no suitable signature algorithm），没有时为空。
-        // The OpenSSL reason of the last handshake failure, empty when there is none.
+        // 最近一次记录的失败原因，只用于日志，没有记录时为空。可能是 OpenSSL 的错误串（例如 no suitable
+        // signature algorithm、read timeout expired），也可能是 ZLM 自己写的说明（对端关闭、指纹不符、没协商出 SRTP 套件）。
+        // Last recorded failure reason, for logs only, empty when none was recorded: either an OpenSSL error
+        // string or ZLM's own text (peer closed, fingerprint mismatch, no SRTP crypto suite).
         const std::string& GetFailureReason() const
         {
             return this->failureReason;

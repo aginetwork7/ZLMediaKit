@@ -304,30 +304,30 @@ void WebRtcTransport::onCreate() {
 static constexpr char kDtlsCertArg[] = "dtls_cert";
 static constexpr char kDtlsCertMldsa87[] = "mldsa87";
 
-void WebRtcTransport::setDtlsCert(const std::string &dtls_cert) {
-    if (dtls_cert.empty()) {
-        _dtls_cert.clear();
+void WebRtcTransport::setDtlsCertType(const std::string &cert_type) {
+    if (cert_type.empty()) {
+        _requested_dtls_cert_type.clear();
         return;
     }
-    if (dtls_cert != kDtlsCertMldsa87) {
+    if (cert_type != kDtlsCertMldsa87) {
         // The value is percent-decoded client input: never log it raw, it may carry line breaks or terminal escapes.
-        _dtls_cert = "(unknown)";
-        WarnL << getIdentifier() << " unknown dtls_cert value (" << dtls_cert.size() << " bytes), using the classic DTLS certificate";
+        _requested_dtls_cert_type = "(unknown)";
+        WarnL << getIdentifier() << " unknown dtls_cert value (" << cert_type.size() << " bytes), using the classic DTLS certificate";
         return;
     }
-    _dtls_cert = dtls_cert;
+    _requested_dtls_cert_type = cert_type;
     if (_answer_sdp) {
         // answer 里的指纹已经发出去了，再换证书就对不上；setWebRtcArgs 总在 getAnswerSdp 之前调，走不到这里
-        WarnL << getIdentifier() << " dtls_cert=" << dtls_cert << " arrived after the answer, keeping the classic DTLS certificate";
+        WarnL << getIdentifier() << " dtls_cert=" << cert_type << " arrived after the answer, keeping the classic DTLS certificate";
         return;
     }
     // onCreate 里建的 DtlsTransport 还没 Run、指纹还没进 answer，直接换成用 ML-DSA-87 上下文的那个
     // The DtlsTransport built in onCreate has not run and its fingerprint is not in an answer yet: replace it
-    _dtls_transport = std::make_shared<RTC::DtlsTransport>(_poller, this, true);
+    _dtls_transport = std::make_shared<RTC::DtlsTransport>(_poller, this, /*preferMldsa87=*/true);
     if (_dtls_transport->UsesMldsa87()) {
-        InfoL << getIdentifier() << " dtls_cert=" << dtls_cert << ": using the ML-DSA-87 DTLS certificate";
+        InfoL << getIdentifier() << " dtls_cert=" << cert_type << ": using the ML-DSA-87 DTLS certificate";
     } else {
-        WarnL << getIdentifier() << " dtls_cert=" << dtls_cert << " but this process has no ML-DSA-87 certificate, using the classic one";
+        WarnL << getIdentifier() << " dtls_cert=" << cert_type << " but this process has no ML-DSA-87 certificate, using the classic one";
     }
 }
 
@@ -685,7 +685,7 @@ void WebRtcTransport::setOnShutdown(function<void(const SockException &ex)> cb) 
 
 std::string WebRtcTransport::dtlsCertForLog() const {
     bool mldsa87 = _dtls_transport && _dtls_transport->UsesMldsa87();
-    return std::string("dtls_cert=") + (_dtls_cert.empty() ? "(none)" : _dtls_cert) + ", certificate " + (mldsa87 ? "ML-DSA-87" : "classic");
+    return std::string("dtls_cert=") + (_requested_dtls_cert_type.empty() ? "(none)" : _requested_dtls_cert_type) + ", certificate " + (mldsa87 ? "ML-DSA-87" : "classic");
 }
 
 void WebRtcTransport::onShutdown(const SockException &ex) {
@@ -2082,7 +2082,7 @@ static void setWebRtcArgs(const WebRtcArgs &args, const string &type, WebRtcInte
         }
     }
 
-    rtc.setDtlsCert(args[kDtlsCertArg]);
+    rtc.setDtlsCertType(args[kDtlsCertArg]);
 
     auto preferred_tcp = args["preferred_tcp"];
     if (!preferred_tcp.empty()) {

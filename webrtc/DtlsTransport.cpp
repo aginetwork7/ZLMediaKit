@@ -147,7 +147,7 @@ namespace RTC
         static Ptr instance = []() -> Ptr {
             try
             {
-                return Ptr(new DtlsEnvironment(true));
+                return Ptr(new DtlsEnvironment(/*mldsa87=*/true));
             }
             catch (std::exception&)
             {
@@ -686,11 +686,11 @@ namespace RTC
         DtlsEnvironment::MldsaInstance();
     }
 
-    DtlsTransport::DtlsTransport(EventPoller::Ptr poller, Listener* listener, bool mldsa87)
+    DtlsTransport::DtlsTransport(EventPoller::Ptr poller, Listener* listener, bool preferMldsa87)
       : poller(std::move(poller)), listener(listener)
     {
         MS_TRACE();
-        if (mldsa87)
+        if (preferMldsa87)
             env = DtlsEnvironment::MldsaInstance();
         if (!env)
             env = DtlsEnvironment::Instance().shared_from_this();

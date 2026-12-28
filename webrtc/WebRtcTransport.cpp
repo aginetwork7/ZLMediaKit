@@ -305,14 +305,17 @@ static constexpr char kDtlsCertArg[] = "dtls_cert";
 static constexpr char kDtlsCertMldsa87[] = "mldsa87";
 
 void WebRtcTransport::setDtlsCert(const std::string &dtls_cert) {
-    _dtls_cert = dtls_cert;
     if (dtls_cert.empty()) {
+        _dtls_cert.clear();
         return;
     }
     if (dtls_cert != kDtlsCertMldsa87) {
-        WarnL << getIdentifier() << " unknown dtls_cert=" << dtls_cert << ", using the classic DTLS certificate";
+        // The value is percent-decoded client input: never log it raw, it may carry line breaks or terminal escapes.
+        _dtls_cert = "(unknown)";
+        WarnL << getIdentifier() << " unknown dtls_cert value (" << dtls_cert.size() << " bytes), using the classic DTLS certificate";
         return;
     }
+    _dtls_cert = dtls_cert;
     if (_answer_sdp) {
         // answer 里的指纹已经发出去了，再换证书就对不上；setWebRtcArgs 总在 getAnswerSdp 之前调，走不到这里
         WarnL << getIdentifier() << " dtls_cert=" << dtls_cert << " arrived after the answer, keeping the classic DTLS certificate";
@@ -519,10 +522,8 @@ void WebRtcTransport::OnDtlsTransportFailed(const RTC::DtlsTransport *dtlsTransp
     // 原因是 no suitable signature algorithm（对方 ClientHello 的 signature_algorithms 里没有 ML-DSA）。
     // For troubleshooting: the flag, the certificate actually used and the reason, in one line.
     auto &reason = dtlsTransport->GetFailureReason();
-    bool mldsa87 = dtlsTransport->UsesMldsa87();
-    WarnL << getIdentifier() << " DTLS handshake failed, dtls_cert=" << (_dtls_cert.empty() ? "(none)" : _dtls_cert)
-          << ", certificate " << (mldsa87 ? "ML-DSA-87" : "classic") << ", reason: " << (reason.empty() ? "unknown" : reason)
-          << (mldsa87 ? "; a peer that cannot use ML-DSA-87 should retry without dtls_cert=mldsa87" : "");
+    WarnL << getIdentifier() << " DTLS handshake failed, " << dtlsCertForLog() << ", reason: " << (reason.empty() ? "unknown" : reason)
+          << (dtlsTransport->UsesMldsa87() ? "; a peer that cannot use ML-DSA-87 should retry without dtls_cert=mldsa87" : "");
     onShutdown(SockException(Err_shutdown, "dtls transport failed"));
 }
 
@@ -688,8 +689,20 @@ void WebRtcTransport::setOnShutdown(function<void(const SockException &ex)> cb) 
     _on_shutdown = cb ? std::move(cb) : [](const SockException &) {};
 }
 
+std::string WebRtcTransport::dtlsCertForLog() const {
+    bool mldsa87 = _dtls_transport && _dtls_transport->UsesMldsa87();
+    return std::string("dtls_cert=") + (_dtls_cert.empty() ? "(none)" : _dtls_cert) + ", certificate " + (mldsa87 ? "ML-DSA-87" : "classic");
+}
+
 void WebRtcTransport::onShutdown(const SockException &ex) {
     TraceL << ex;
+    // The inactivity timers (rtc.timeoutSec, 15 s on the SFU) end a stalled DTLS handshake long before OpenSSL gives
+    // up retransmitting (about 34 s), so OnDtlsTransportFailed never logs it. Say here that DTLS was the stuck part.
+    if (!_shutdown && ex.getErrCode() == Err_timeout && _dtls_transport
+        && _dtls_transport->GetState() == RTC::DtlsTransport::DtlsState::CONNECTING) {
+        WarnL << getIdentifier() << " DTLS handshake timed out: still connecting when the session timed out (" << ex.what()
+              << "), " << dtlsCertForLog();
+    }
     _shutdown = true;
     if (_on_shutdown) {
         _on_shutdown(ex);

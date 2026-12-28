@@ -299,6 +299,8 @@ protected:
 
 private:
     void sendSockData(const char *buf, size_t len, const IceTransport::Pair::Ptr& pair = nullptr);
+    // "dtls_cert=<flag>, certificate <ML-DSA-87|classic>" for the DTLS failure and timeout logs
+    std::string dtlsCertForLog() const;
     void setRemoteDtlsFingerprint(SdpType type, const RtcSession &remote);
     void updateNetworkInfo(const IceTransport::Pair::Ptr &pair, bool force = false);
 

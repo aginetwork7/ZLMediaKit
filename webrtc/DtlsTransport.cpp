@@ -1139,6 +1139,15 @@ namespace RTC
             {
                 MS_WARN_TAG(dtls, "connection failed");
 
+                // close_notify during the handshake is not an OpenSSL error, so nothing above recorded a reason.
+                // Read the flag before Reset(): SSL_clear() resets it.
+                if (this->failureReason.empty())
+                {
+                    this->failureReason = (SSL_get_shutdown(this->ssl) & SSL_RECEIVED_SHUTDOWN) != 0
+                                            ? "the peer closed the connection (close_notify) during the handshake"
+                                            : "connection failed during the handshake";
+                }
+
                 Reset();
 
                 // Set state and notify the listener.
@@ -1249,8 +1258,7 @@ namespace RTC
         {
             Reset();
 
-            // Set state and notify the listener.
-            this->failureReason = "the peer certificate does not match the SDP fingerprint";
+            // Set state and notify the listener (CheckRemoteFingerprint() recorded the reason).
             this->state = DtlsState::FAILED;
             this->listener->OnDtlsTransportFailed(this);
 
@@ -1301,6 +1309,7 @@ namespace RTC
         if (!certificate)
         {
             MS_WARN_TAG(dtls, "no certificate was provided by the peer");
+            this->failureReason = "the peer sent no certificate";
 
             return false;
         }
@@ -1336,6 +1345,7 @@ namespace RTC
 
         if (ret == 0)
         {
+            this->failureReason = PeekOpenSslError("X509_digest() of the peer certificate failed");
             MS_ERROR("X509_digest() failed");
 
             X509_free(certificate);
@@ -1357,6 +1367,7 @@ namespace RTC
               "fingerprint in the remote certificate (%s) does not match the announced one (%s)",
               hexFingerprint,
               this->remoteFingerprint.value.c_str());
+            this->failureReason = "the peer certificate does not match the SDP fingerprint";
             X509_free(certificate);
             return false;
         }
@@ -1376,6 +1387,8 @@ namespace RTC
 
         if (ret != 1)
         {
+            // The fingerprint matched; only exporting the peer certificate failed.
+            this->failureReason = PeekOpenSslError("PEM_write_bio_X509() of the peer certificate failed");
             LOG_OPENSSL_ERROR("PEM_write_bio_X509() failed");
 
             X509_free(certificate);
@@ -1390,6 +1403,7 @@ namespace RTC
 
         if (!mem || !mem->data || mem->length == 0u)
         {
+            this->failureReason = PeekOpenSslError("BIO_get_mem_ptr() for the peer certificate failed");
             LOG_OPENSSL_ERROR("BIO_get_mem_ptr() failed");
 
             X509_free(certificate);
@@ -1631,7 +1645,23 @@ namespace RTC
         }
 
         ERR_clear_error();
-        DTLSv1_handle_timeout(this->ssl);
+
+        // -1 means OpenSSL gave up retransmitting (more than DTLS1_TMO_ALERT_COUNT timeouts, about 34 s with
+        // onSslDtlsTimer) and stopped its timer, so nothing would ever fail this transport otherwise. The
+        // "timeout too high" branch in SetTimeout() cannot catch it: onSslDtlsTimer caps the interval at 4 s.
+        if (DTLSv1_handle_timeout(this->ssl) < 0)
+        {
+            this->failureReason = PeekOpenSslError("DTLS handshake timed out");
+            LOG_OPENSSL_ERROR("DTLSv1_handle_timeout() failed");
+
+            Reset();
+
+            // Set state and notify the listener.
+            this->state = DtlsState::FAILED;
+            this->listener->OnDtlsTransportFailed(this);
+
+            return;
+        }
 
         // If required, send DTLS data.
         SendPendingOutgoingDtlsData();

@@ -24,7 +24,10 @@
 #include <thread>
 #include <vector>
 
+#include <openssl/objects.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include "Poller/EventPoller.h"
 #include "Util/logger.h"
@@ -144,6 +147,48 @@ static vector<vector<uint8_t>> clientHello(const char *sigalgs, string &error) {
     return out;
 }
 
+// First entry of nid in name, "" when absent. (X509_NAME_get_text_by_NID is deprecated since OpenSSL 4.0.)
+static string nameEntry(const X509_NAME *name, int nid) {
+    int i = X509_NAME_get_index_by_NID(name, nid, -1);
+    if (i < 0) {
+        return "";
+    }
+    auto data = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, i));
+    // ASN1_STRING data is NUL-terminated; ASN1_STRING_length is deprecated since 4.1 and its successor is not in 3.5.
+    return string(reinterpret_cast<const char *>(ASN1_STRING_get0_data(data)));
+}
+
+// The self-signed profile GenerateCertificateAndPrivateKey and GenerateMldsa87CertificateAndPrivateKey both
+// build with their own copy of the same steps, read back from the PEM the peer received, so the two copies cannot
+// drift apart unnoticed: v3, nonzero serial, O == CN == <prefix><digits>, issuer == subject, valid 10 years
+// either side of creation, signed by its own key with the given algorithm.
+static void expectSelfSignedProfile(const string &name, const string &pem, const string &cn_prefix, int sig_nid) {
+    BIO *bio = BIO_new_mem_buf(pem.data(), (int)pem.size());
+    X509 *cert = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
+    BIO_free(bio);
+    expect(name + ": the peer certificate parses", cert != nullptr);
+    if (!cert) {
+        return;
+    }
+    expect(name + ": version 3", X509_get_version(cert) == 2);
+    expect(name + ": nonzero serial", ASN1_INTEGER_get(X509_get0_serialNumber(cert)) > 0);
+    string cn_str = nameEntry(X509_get_subject_name(cert), NID_commonName);
+    string o = nameEntry(X509_get_subject_name(cert), NID_organizationName);
+    string suffix = cn_str.size() > cn_prefix.size() ? cn_str.substr(cn_prefix.size()) : "";
+    expect(name + ": CN is the prefix and a number", cn_str.compare(0, cn_prefix.size(), cn_prefix) == 0 && !suffix.empty()
+           && suffix.find_first_not_of("0123456789") == string::npos, cn_str);
+    expect(name + ": O equals CN", cn_str == o, o);
+    expect(name + ": self-issued", X509_NAME_cmp(X509_get_subject_name(cert), X509_get_issuer_name(cert)) == 0);
+    int days = 0, secs = 0;
+    ASN1_TIME_diff(&days, &secs, X509_get0_notBefore(cert), X509_get0_notAfter(cert));
+    expect(name + ": valid for 20 years", days == 7300, to_string(days) + " days");
+    EVP_PKEY *key = X509_get0_pubkey(cert);
+    expect(name + ": signed by its own key", key && X509_verify(cert, key) == 1);
+    int nid = X509_get_signature_nid(cert);
+    expect(name + ": signature algorithm", nid == sig_nid, OBJ_nid2sn(nid));
+    X509_free(cert);
+}
+
 static void connect(Peer &client, Peer &server, const string &client_fp_for_server, const string &server_fp_for_client) {
     server.transport->SetRemoteFingerprint(sha256Fingerprint(client_fp_for_server));
     client.transport->SetRemoteFingerprint(sha256Fingerprint(server_fp_for_client));
@@ -186,6 +231,7 @@ int main() {
         connect(client, server, sha256Of(*client.transport), fp);
         expect("classic handshake: server connected", server.connected, server.transport->GetFailureReason());
         expect("classic handshake: client connected", client.connected, client.transport->GetFailureReason());
+        expectSelfSignedProfile("classic certificate", client.remote_cert, "mediasoup", NID_ecdsa_with_SHA1);
     });
     poller->sync([&]() {
         Peer client, server;
@@ -194,6 +240,11 @@ int main() {
         connect(client, server, sha256Of(*client.transport), sha256Of(*server.transport));
         expect("mldsa87 handshake: server connected", server.connected, server.transport->GetFailureReason());
         expect("mldsa87 handshake: client connected", client.connected, client.transport->GetFailureReason());
+#if defined(DTLS1_3_VERSION)
+        expectSelfSignedProfile("ML-DSA-87 certificate", client.remote_cert, "mediasoup-mldsa87-", NID_ML_DSA_87);
+#else
+        expectSelfSignedProfile("fallback certificate", client.remote_cert, "mediasoup", NID_ecdsa_with_SHA1);
+#endif
     });
 
     // ---- Failure reasons ----

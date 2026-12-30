@@ -1058,6 +1058,8 @@ void WebRtcTransportImp::onStartWebRTC() {
             ++index;
         }
     }
+    // A WHEP player records its device (the publisher it plays from) as soon as it is up.
+    WebRtcMetering::Instance().onConnected(static_pointer_cast<WebRtcTransportImp>(shared_from_this()));
 }
 
 void WebRtcTransportImp::onCheckAnswer(RtcSession &sdp) {
@@ -1681,6 +1683,9 @@ void WebRtcTransportImp::safeShutdown(const SockException &ex) {
 void WebRtcTransportImp::onShutdown(const SockException &ex) {
     WarnL << ex;
     WebRtcTransport::onShutdown(ex);
+    // The connection leaves getWebRtcConnectionList now; anything it sends until it is destroyed no
+    // longer reaches the peer, so its final metering line is taken here.
+    WebRtcMetering::Instance().onClosed(*this, ex.what());
     unrefSelf();
 }
 
@@ -1895,6 +1900,33 @@ size_t countWebRtcPlayers(const std::string &vhost, const std::string &app, cons
 
 static size_t countWebRtcPlayers(const MediaInfo &info) {
     return countWebRtcPlayers(info.vhost, info.app, info.stream);
+}
+
+std::string getWebRtcMediaKey(const std::string &app, const std::string &stream) {
+    return app + "\n" + stream;
+}
+
+std::unordered_map<std::string, WhipPublisherRef> getWhipPublishersByMedia(const std::vector<WebRtcTransportImp::Ptr> &transports) {
+    std::unordered_map<std::string, WhipPublisherRef> publishers;
+    for (const auto &transport : transports) {
+        if (!transport->isWhipPublisher() || transport->isShutdown()) {
+            continue;
+        }
+        if (auto batch = dynamic_pointer_cast<MultiSourceWebRtcPusher>(transport)) {
+            auto &media_info = batch->getMediaInfo();
+            auto session = BatchPublishSessionManager::Instance().getSession(media_info.app, media_info.stream);
+            if (!session) {
+                continue;
+            }
+            for (const auto &source_id : session->getBoundSourceIds()) {
+                publishers.emplace(getWebRtcMediaKey(media_info.app, source_id), WhipPublisherRef { transport->getIdentifier(), media_info.stream });
+            }
+        } else if (auto pusher = dynamic_pointer_cast<WebRtcPusher>(transport)) {
+            auto &media_info = pusher->getMediaInfo();
+            publishers.emplace(getWebRtcMediaKey(media_info.app, media_info.stream), WhipPublisherRef { transport->getIdentifier(), media_info.stream });
+        }
+    }
+    return publishers;
 }
 
 template<typename Type>

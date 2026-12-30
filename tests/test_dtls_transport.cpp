@@ -149,7 +149,8 @@ static vector<vector<uint8_t>> clientHello(const char *sigalgs, string &error) {
 
 // First entry of nid in name, "" when absent. (X509_NAME_get_text_by_NID is deprecated since OpenSSL 4.0.)
 static string nameEntry(const X509_NAME *name, int nid) {
-    int i = X509_NAME_get_index_by_NID(name, nid, -1);
+    // OpenSSL 1.1.1 (linux.yml builds against it) declares this parameter non-const; 3.0+ declares it const.
+    int i = X509_NAME_get_index_by_NID(const_cast<X509_NAME *>(name), nid, -1);
     if (i < 0) {
         return "";
     }

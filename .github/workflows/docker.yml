@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  pull_request:
 
 env:
   # Target registry from repository variables (for example AWS ECR)
@@ -12,6 +13,8 @@ env:
 
 jobs:
   build:
+    # 只在打 tag 时跑。上面的 on 里加了 pull_request，不限定事件类型的话每个 PR 都会推生产 ECR。
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -76,7 +79,9 @@ jobs:
           cache-to: |
             type=gha,scope=zlm-linux-arm64-release,mode=max
             type=registry,ref=${{ vars.IMAGES_REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
-          platforms: linux/arm64
+          # amd64 在 arm runner 上由 QEMU 模拟编译，比 arm64 慢很多，一次推出多架构 manifest
+          # amd64 is cross-built under QEMU on the arm runner, much slower than arm64; one push, one multi-arch manifest
+          platforms: linux/arm64,linux/amd64
 
       # Sign the resulting Docker image digest except on PRs.
       # This will only write to the public Rekor transparency log when the Docker
@@ -90,3 +95,291 @@ jobs:
 #        # This step uses the identity token to provision an ephemeral certificate
 #        # against the sigstore community Fulcio instance.
 #        run: cosign sign ${{ steps.meta.outputs.tags }}@${{ steps.build-and-push.outputs.digest }}
+
+  # PR 上只构建、不推，并在构建出来的镜像里验证 OpenSSL。
+  # 为什么要有这个 job：上面那个 build 只在打 tag 时跑，而且直接推生产 registry，
+  # 所以在这之前没有任何地方能证明 dockerfile 改完还编得过。
+  build-pr:
+    # 矩阵字段都会进自动生成的 job 名（含 64 位校验和），显式命名，check 名字短且稳定
+    name: build-pr (${{ matrix.name }})
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 退路：OpenSSL 3.5 LTS，官方支持到 2030-04-08。发布镜像（设备和云端共用）默认是 dockerfile 里的 4.1，
+          # 这一档只保证 4.1 出问题时换回 3.5 的那条路编得过、跑得起来，不是哪个部署在用的版本。
+          # 只有这一档显式传版本参数。
+          - name: openssl-3.5-lts
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            openssl_version: "3.5.10"
+            openssl_sha256: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+          # 发布用的版本：设备和云端共用一个镜像，OpenSSL 用 dockerfile 的 ARG 默认值（4.1，DTLS 1.3 只有 4.1.0+
+          # 才有；4.1 不是 LTS，支持到 2027-11-23）。4.1 两档不写版本，下面从 dockerfile 读，和 tag 发版编的是同一个版本。
+          - name: openssl-4.1
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          # 发版 manifest 现在同时出 arm64 和 amd64（云端 SFU 跑在 x86 上），所以 amd64 这一档也要
+          # 在 PR 上编一遍，证明自编 OpenSSL 的静态链接在 amd64 上同样成立。
+          # 用原生 x64 runner 而不是 arm runner 上的 QEMU：QEMU 下编 OpenSSL + ZLM 慢得多，
+          # 而且 docker run 也要靠模拟，下面那两步运行时验证就不是真机结果了。
+          - name: openssl-4.1-amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 下载submodule源码
+        run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
+
+      # 矩阵没写版本的档（发布用的 4.1）从 dockerfile 的 ARG 默认值读版本和校验和，版本只在 dockerfile 里写一次：
+      # 只改 dockerfile 时 PR 编的就是新版本，不会出现 PR 验旧版本、tag 发新版本的情况。
+      - name: OpenSSL 版本
+        run: |
+          set -eu
+          version="${{ matrix.openssl_version }}"
+          sha256="${{ matrix.openssl_sha256 }}"
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^ARG OPENSSL_VERSION=//p' dockerfile)
+            sha256=$(sed -n 's/^ARG OPENSSL_SHA256=//p' dockerfile)
+          fi
+          test -n "$version" && test -n "$sha256"
+          echo "OPENSSL_VERSION=$version" >> "$GITHUB_ENV"
+          echo "OPENSSL_SHA256=$sha256" >> "$GITHUB_ENV"
+          echo "OpenSSL $version"
+
+      # DTLS 记录切分的回归测试。没有任何外部依赖，直接编直接跑，几秒钟出结果。
+      - name: DTLS 记录切分单元测试
+        run: g++ -std=c++11 -Wall -Werror -o test_dtls_record tests/test_dtls_record.cpp && ./test_dtls_record
+
+      - name: Setup Docker buildx
+        uses: docker/setup-buildx-action@79abd3f86f79a9d68a23c75a09a9a85889262adf
+
+      - name: Build Docker image (${{ matrix.name }})
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a
+        with:
+          context: .
+          file: ./dockerfile
+          push: false
+          load: true
+          tags: zlmediakit:pr-${{ matrix.name }}
+          build-args: |
+            MODEL=Release
+            OPENSSL_VERSION=${{ env.OPENSSL_VERSION }}
+            OPENSSL_SHA256=${{ env.OPENSSL_SHA256 }}
+          # GHA 缓存按 ref 隔离：发版 job 只在 tag 上跑，它写的缓存 PR 读不到，所以每一档用自己的 scope 读写。
+          # PR 写的缓存只在这个 PR 的 ref 下可见，发版 job 读不到，不会影响发版产物。
+          cache-from: type=gha,scope=zlm-pr-${{ matrix.name }}
+          cache-to: type=gha,scope=zlm-pr-${{ matrix.name }},mode=max
+          platforms: ${{ matrix.platform }}
+
+      # DtlsTransport 的回归测试（按会话选证书、失败原因、握手超时）要链镜像里那份 OpenSSL，所以导出 dockerfile
+      # 的 build 阶段在里面编。参数和上一步相同，同一个 builder 刚编过，层全部命中缓存，只多一次导出。
+      - name: Build stage image for the DtlsTransport test (${{ matrix.name }})
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a
+        with:
+          context: .
+          file: ./dockerfile
+          target: build
+          push: false
+          load: true
+          tags: zlmediakit-build:pr-${{ matrix.name }}
+          build-args: |
+            MODEL=Release
+            OPENSSL_VERSION=${{ env.OPENSSL_VERSION }}
+            OPENSSL_SHA256=${{ env.OPENSSL_SHA256 }}
+          cache-from: type=gha,scope=zlm-pr-${{ matrix.name }}
+          platforms: ${{ matrix.platform }}
+
+      # ZLToolKit 用它自己的 CMake 单独编成静态库，测试和 MediaServer 一样静态链镜像里那份 OpenSSL。
+      # 4.1 两档跑 DTLS 1.3 + ML-DSA-87 的分支，3.5 那档跑落回传统证书的分支。
+      # 握手超时那个用例要等 OpenSSL 放弃重传，约 35 秒。
+      - name: DtlsTransport 单元测试
+        run: |
+          docker run --rm -v "$PWD:/src:ro" zlmediakit-build:pr-${{ matrix.name }} bash -euxc '
+            cmake -S /src/3rdpart/ZLToolKit -B /tmp/zltk -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+              -DOPENSSL_ROOT_DIR=/usr/local/openssl -DOPENSSL_USE_STATIC_LIBS=TRUE
+            cmake --build /tmp/zltk --target ZLToolKit -j "$(nproc)"
+            g++ -std=c++11 -DENABLE_OPENSSL -I/src/webrtc -I/src/3rdpart/ZLToolKit/src -I/usr/local/openssl/include \
+              /src/tests/test_dtls_transport.cpp /src/webrtc/DtlsTransport.cpp \
+              /tmp/zltk/lib/libZLToolKit.a /usr/local/openssl/lib/libssl.a /usr/local/openssl/lib/libcrypto.a \
+              -lpthread -ldl -o /tmp/test_dtls_transport
+            /tmp/test_dtls_transport'
+
+      # --entrypoint 不能省：镜像的 ENTRYPOINT 是 docker-entrypoint.sh，不加的话
+      # "openssl version" 会被当成 MediaServer 的参数传进去，脚本先因为缺环境变量退出
+      - name: 镜像里的 OpenSSL 版本
+        run: |
+          set -eux
+          got=$(docker run --rm --entrypoint openssl zlmediakit:pr-${{ matrix.name }} version)
+          echo "$got"
+          echo "$got" | grep -q "OpenSSL ${OPENSSL_VERSION} "
+
+      # 起一个 media 配置的容器（sslport=8449），用镜像自带的 openssl 当客户端去握手。
+      # 客户端必须用镜像里那个：runner 自带的是 OpenSSL 3.0.x，根本不认 X25519MLKEM768。
+      - name: HTTPS 8449 握手验证
+        run: |
+          set -eux
+          docker run -d --name zlm-verify-${{ matrix.name }} \
+            -e MEDIA_CONFIG_TYPE=media \
+            -e MEDIA_SERVICE_HOOK_BASE_URL=http://127.0.0.1:1 \
+            -e MEDIA_SERVER_SECRET=ci-verify-not-a-real-secret \
+            zlmediakit:pr-${{ matrix.name }}
+          for i in $(seq 1 30); do
+            if docker exec zlm-verify-${{ matrix.name }} sh -c 'echo | openssl s_client -connect 127.0.0.1:8449 -brief' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          # tee 会吃掉 s_client 的退出码，所以一律断言输出内容，不靠退出码
+          # 只给 X25519MLKEM768：必须握手成功，并且协商出来的就是它
+          docker exec zlm-verify-${{ matrix.name }} sh -c \
+            'echo | openssl s_client -connect 127.0.0.1:8449 -groups X25519MLKEM768 -brief 2>&1' | tee mlkem.txt
+          grep -q "CONNECTION ESTABLISHED" mlkem.txt
+          grep -qi "X25519MLKEM768" mlkem.txt
+          # 只给 X25519：必须仍然能回退，不能因为上了后量子就把只会传统算法的客户端挡在外面
+          docker exec zlm-verify-${{ matrix.name }} sh -c \
+            'echo | openssl s_client -connect 127.0.0.1:8449 -groups X25519 -brief 2>&1' | tee x25519.txt
+          grep -q "CONNECTION ESTABLISHED" x25519.txt
+          ! grep -qi "MLKEM" x25519.txt
+
+      # 云端 SFU 不能加载镜像自带的 default.pem（私钥公开），DTLS 证书要由 ZLM 启动后自己生成。
+      # ZLM 加载证书时会打 "Add certificate of: <CN>"（debug 级，入口脚本固定 -l 1）。
+      # 上一步 media 容器的日志里必须有这一行，证明这个级别下它看得见；SFU 容器启动完成后必须没有。
+      - name: SFU 不加载 default.pem
+        run: |
+          set -eux
+          # 先落文件再 grep：run 默认带 pipefail，grep -q 提前退出会让 docker logs 收到 SIGPIPE，管道整体判失败
+          docker logs zlm-verify-${{ matrix.name }} > media.log 2>&1
+          grep -q "Add certificate of: default.zlmediakit.com" media.log
+          docker run -d --name zlm-verify-sfu-${{ matrix.name }} \
+            -e MEDIA_CONFIG_TYPE=sfu \
+            -e EXTERN_IP=127.0.0.1 \
+            -e MEDIA_SERVER_ID=ci-verify \
+            -e MEDIA_SERVICE_HOOK_BASE_URL=http://127.0.0.1:1 \
+            -e MEDIA_SERVER_SECRET=ci-verify-not-a-real-secret \
+            zlmediakit:pr-${{ matrix.name }}
+          # 证书在 HTTP API 启动之前加载（server/main.cpp），等到这一行出现再断言，不会因为还没走到而误判成通过
+          for _ in $(seq 1 30); do
+            docker logs zlm-verify-sfu-${{ matrix.name }} > sfu.log 2>&1
+            if grep -q "已启动http api 接口" sfu.log; then
+              break
+            fi
+            sleep 1
+          done
+          grep -q "已启动http api 接口" sfu.log
+          # 不用 "! grep"：bash 的 set -e 不会因为 ! 取反后的失败退出，放在中间就成了空断言
+          if grep "Add certificate of:" sfu.log; then
+            echo "SFU loaded a certificate from -s; it should generate its DTLS certificate" >&2
+            exit 1
+          fi
+
+      # D25：SFU 启动时生成两张 DTLS 证书（传统 / ML-DSA-87，按会话用 dtls_cert=mldsa87 选）。
+      # ML-DSA 证书只能用在 DTLS 1.3 上，OpenSSL 4.1 才有 DTLS 1.3，所以 3.5 那一档要看到落回传统的那条日志。
+      # 两张证书都在 HTTP API 启动之前生成（server/main.cpp），上一步已经等到 API 启动。
+      - name: SFU 启动时生成 DTLS 证书
+        run: |
+          set -eux
+          docker logs zlm-verify-sfu-${{ matrix.name }} > sfu-certs.log 2>&1
+          grep -q "DTLS certificate ready: classic" sfu-certs.log
+          case "${OPENSSL_VERSION}" in
+            4.*) grep -q "DTLS certificate ready: ML-DSA-87" sfu-certs.log ;;
+            *) grep -q "No ML-DSA-87 DTLS certificate" sfu-certs.log ;;
+          esac
+
+      # D25 的信令层回归：URL 参数 dtls_cert 到 answer 里的 a=fingerprint 这一整段（setWebRtcArgs ->
+      # WebRtcTransport::setDtlsCertType -> getAnswerSdp）。上面的 DtlsTransport 单元测试不链 WebRtcTransport，测不到它。
+      # 另起一个 SFU，用 WHIP 推三次同一个 offer（不带 dtls_cert、dtls_cert=mldsa87、未知值，各用一路流），
+      # 每次 answer 的指纹和启动日志里那张证书的 sha-256 比，并用日志确认走的是哪个分支。
+      # 推流要过 on_publish，hook 指向 runner 上一个一律回 code 0 的桩；offer 只需过 RtcSession::checkValid
+      # （BUNDLE、rtcp-mux、sendonly 要带 ssrc），不推媒体。3.5 那档没有 ML-DSA 证书，三次都应是传统指纹。
+      # setDtlsCertType 若被挪到出 answer 之后，mldsa87 那次会走 "arrived after the answer" 留在传统证书，4.1 档就会挂。
+      - name: WHIP 按 dtls_cert 选证书
+        run: |
+          set -eux
+          cat > hook_stub.py <<'EOF'
+          import http.server, json
+          class Hook(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                  body = json.dumps({"code": 0, "msg": "success"}).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+          http.server.ThreadingHTTPServer(("0.0.0.0", 18081), Hook).serve_forever()
+          EOF
+          python3 hook_stub.py > hook_stub.log 2>&1 &
+          name=zlm-verify-whip-${{ matrix.name }}
+          docker run -d --name "$name" \
+            --add-host host.docker.internal:host-gateway \
+            -e MEDIA_CONFIG_TYPE=sfu \
+            -e EXTERN_IP=127.0.0.1 \
+            -e MEDIA_SERVER_ID=ci-verify-whip \
+            -e MEDIA_SERVICE_HOOK_BASE_URL=http://host.docker.internal:18081 \
+            -e MEDIA_SERVER_SECRET=ci-verify-not-a-real-secret \
+            zlmediakit:pr-${{ matrix.name }}
+          for _ in $(seq 1 30); do
+            docker logs "$name" > whip.log 2>&1
+            if grep -q "已启动http api 接口" whip.log; then
+              break
+            fi
+            sleep 1
+          done
+          grep -q "已启动http api 接口" whip.log
+          # 日志带颜色控制符，指纹只取十六进制和冒号
+          classic=$(sed -n 's/.*DTLS certificate ready: classic, .*sha-256 \([0-9A-F:]*\).*/\1/p' whip.log | head -n 1)
+          mldsa=$(sed -n 's/.*DTLS certificate ready: ML-DSA-87, .*sha-256 \([0-9A-F:]*\).*/\1/p' whip.log | head -n 1)
+          test -n "$classic"
+          case "${OPENSSL_VERSION}" in
+            4.*) test -n "$mldsa" && test "$mldsa" != "$classic"; want_mldsa87="$mldsa" ;;
+            *) test -z "$mldsa"; want_mldsa87="$classic" ;;
+          esac
+          printf '%s\r\n' 'v=0' 'o=- 1 2 IN IP4 127.0.0.1' 's=-' 't=0 0' 'a=group:BUNDLE 0' 'a=msid-semantic: WMS ci' \
+            'm=video 9 UDP/TLS/RTP/SAVPF 96' 'c=IN IP4 0.0.0.0' 'a=rtcp:9 IN IP4 0.0.0.0' \
+            'a=ice-ufrag:ciwh' 'a=ice-pwd:ciwhipciwhipciwhipciwhipci' \
+            'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF' \
+            'a=setup:actpass' 'a=mid:0' 'a=sendonly' 'a=rtcp-mux' 'a=rtpmap:96 H264/90000' \
+            'a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' \
+            'a=ssrc:11111111 cname:ci' 'a=ssrc:11111111 msid:ci ci-video' > offer.sdp
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
+          # 参数：流名后缀、dtls_cert 的值（空 = 不带）、answer 里应有的指纹、这次会话日志里应有的那一行
+          whip() {
+            url="http://$ip:8080/index/api/whip?app=live&stream=ci-whip-$1"
+            if [ -n "$2" ]; then url="$url&dtls_cert=$2"; fi
+            code=$(curl -sS -o "answer-$1.sdp" -w '%{http_code}' -H 'Content-Type: application/sdp' --data-binary @offer.sdp "$url")
+            cat "answer-$1.sdp"
+            test "$code" = 201
+            got=$(sed -n 's/^a=fingerprint:sha-256 \([0-9A-F:]*\).*/\1/p' "answer-$1.sdp" | sort -u)
+            test "$got" = "$3"
+            if [ -n "$4" ]; then
+              docker logs "$name" > whip.log 2>&1
+              grep -qF "$4" whip.log
+            fi
+          }
+          whip plain "" "$classic" ""
+          case "${OPENSSL_VERSION}" in
+            4.*) whip mldsa87 mldsa87 "$want_mldsa87" "dtls_cert=mldsa87: using the ML-DSA-87 DTLS certificate" ;;
+            *) whip mldsa87 mldsa87 "$want_mldsa87" "dtls_cert=mldsa87 but this process has no ML-DSA-87 certificate" ;;
+          esac
+          whip unknown bogus "$classic" "unknown dtls_cert value (5 bytes)"
+          docker logs "$name" > whip.log 2>&1
+          if grep "arrived after the answer" whip.log; then
+            echo "setDtlsCertType ran after the answer was generated" >&2
+            exit 1
+          fi
+
+      - name: 收集容器日志
+        if: always()
+        run: |
+          docker logs zlm-verify-${{ matrix.name }} 2>&1 | tail -50 || true
+          docker logs zlm-verify-sfu-${{ matrix.name }} 2>&1 | tail -50 || true
+          docker logs zlm-verify-whip-${{ matrix.name }} 2>&1 | tail -80 || true
+          cat hook_stub.log 2>/dev/null || true

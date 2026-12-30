@@ -84,10 +84,15 @@ namespace RTC
             using Ptr = std::shared_ptr<DtlsEnvironment>;
             ~DtlsEnvironment();
             static DtlsEnvironment& Instance();
+            // 只挂 ML-DSA-87 证书的那一套（D25）；这个进程生成不了 ML-DSA 证书时返回 nullptr。
+            // ML-DSA-only environment (D25); nullptr when this process cannot generate an ML-DSA certificate.
+            static Ptr MldsaInstance();
 
         private:
-            DtlsEnvironment();
+            explicit DtlsEnvironment(bool mldsa87 = false);
             void GenerateCertificateAndPrivateKey();
+            void GenerateMldsa87CertificateAndPrivateKey();
+            bool BuildSelfSignedCertificate(const std::string& subject, const EVP_MD* md);
             bool ReadCertificateAndPrivateKeyFromContext(SSL_CTX *ctx);
             void CreateSslCtx();
             void GenerateFingerprints();
@@ -97,6 +102,7 @@ namespace RTC
             EVP_PKEY* privateKey{ nullptr };
             SSL_CTX* sslCtx{ nullptr };
             std::vector<Fingerprint> localFingerprints;
+            bool mldsa87{ false };
         };
 
     public:
@@ -175,8 +181,20 @@ namespace RTC
         static std::vector<SrtpCryptoSuiteMapEntry> srtpCryptoSuites;
 
     public:
-        DtlsTransport(toolkit::EventPoller::Ptr poller, Listener* listener);
+        // preferMldsa87：这个会话想用只挂 ML-DSA-87 证书的 SSL_CTX（URL 带 dtls_cert=mldsa87）。只是偏好：
+        // 进程里没有 ML-DSA 证书时落回传统证书，实际用的是哪张要看 UsesMldsa87()。
+        // preferMldsa87: prefer the ML-DSA-87-only SSL_CTX for this session. Only a preference: it falls back to
+        // the classic one when the process has no ML-DSA certificate; UsesMldsa87() tells which one is in use.
+        DtlsTransport(toolkit::EventPoller::Ptr poller, Listener* listener, bool preferMldsa87 = false);
         ~DtlsTransport();
+
+        // 进程启动时调一次，不等第一个会话就备好 DTLS 证书。必须在 -s 证书加载完之后调：传统那张优先用 -s 的证书，
+        // 没有才现生成，选定后整个进程不再变。ML-DSA-87 那张生成不了时（例如 OpenSSL 没有 DTLS 1.3）只打日志，
+        // 带 dtls_cert=mldsa87 的会话落回传统证书。
+        // Called once at startup to prepare the DTLS certificates before the first session. Call it after the -s
+        // certificates are loaded: the classic one prefers them, is generated otherwise, and is then fixed for the
+        // process lifetime. If ML-DSA-87 generation fails, it only logs and flagged sessions fall back to classic.
+        static void CreateCertificates();
 
     public:
         void Dump() const;
@@ -184,6 +202,18 @@ namespace RTC
         std::vector<Fingerprint>& GetLocalFingerprints() const
         {
             return env->localFingerprints;
+        }
+        bool UsesMldsa87() const
+        {
+            return env->mldsa87;
+        }
+        // 最近一次记录的失败原因，只用于日志，没有记录时为空。可能是 OpenSSL 的错误串（例如 no suitable
+        // signature algorithm、read timeout expired），也可能是 ZLM 自己写的说明（对端关闭、指纹不符、没协商出 SRTP 套件）。
+        // Last recorded failure reason, for logs only, empty when none was recorded: either an OpenSSL error
+        // string or ZLM's own text (peer closed, fingerprint mismatch, no SRTP crypto suite).
+        const std::string& GetFailureReason() const
+        {
+            return this->failureReason;
         }
         bool SetRemoteFingerprint(Fingerprint fingerprint);
         void ProcessDtlsData(const uint8_t* data, size_t len);
@@ -245,6 +275,7 @@ namespace RTC
         bool handshakeDone{ false };
         bool handshakeDoneNow{ false };
         std::string remoteCert;
+        std::string failureReason;
         //最大不超过mtu
         static constexpr int SslReadBufferSize{ 2000 };
         uint8_t sslReadBuffer[SslReadBufferSize];

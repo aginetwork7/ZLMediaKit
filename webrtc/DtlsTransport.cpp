@@ -35,6 +35,16 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 using namespace std;
 using namespace toolkit;
 
+static std::string PeekOpenSslError(const char* fallback)
+{
+    auto err = ERR_peek_error();
+    if (err == 0)
+        return fallback;
+    char buf[256];
+    ERR_error_string_n(err, buf, sizeof(buf));
+    return buf;
+}
+
 #define LOG_OPENSSL_ERROR(desc)                                                                    \
     do                                                                                               \
     {                                                                                                \
@@ -125,16 +135,47 @@ namespace RTC
 
     INSTANCE_IMP(DtlsTransport::DtlsEnvironment);
 
+    // 两张证书分在两个 SSL_CTX 里，不能挂进同一个：服务端偏好开着（CreateSslCtx 里的
+    // SSL_OP_CIPHER_SERVER_PREFERENCE）时，只要对方的 signature_algorithms 里有 ML-DSA，OpenSSL 就选
+    // ML-DSA 证书；没带 dtls_cert=mldsa87 的 Chrome >= 161 会被选中 ML-DSA，而 answer 里写的是传统证书的
+    // 指纹，握手失败（product#48 设计 4.16 实测 E6）。
+    // The two certificates live in two SSL_CTXs: with server preference on, OpenSSL picks the ML-DSA
+    // certificate whenever the peer lists ML-DSA, so a Chrome >= 161 session without the flag would get
+    // ML-DSA while the answer carries the classic fingerprint (design 4.16, test E6).
+    DtlsTransport::DtlsEnvironment::Ptr DtlsTransport::DtlsEnvironment::MldsaInstance()
+    {
+        static Ptr instance = []() -> Ptr {
+            try
+            {
+                return Ptr(new DtlsEnvironment(/*mldsa87=*/true));
+            }
+            catch (std::exception&)
+            {
+                WarnL << "No ML-DSA-87 DTLS certificate (the OpenSSL error is logged above); sessions with "
+                         "dtls_cert=mldsa87 fall back to the classic certificate";
+                return nullptr;
+            }
+        }();
+        return instance;
+    }
+
     /* Class methods. */
 
-    DtlsTransport::DtlsEnvironment::DtlsEnvironment()
+    DtlsTransport::DtlsEnvironment::DtlsEnvironment(bool mldsa87) : mldsa87(mldsa87)
     {
         MS_TRACE();
 
-        // Generate a X509 certificate and private key (unless PEM files are provided).
-        auto ssl = toolkit::SSL_Initor::Instance().getSSLCtx("", true);
-        if (!ssl || !ReadCertificateAndPrivateKeyFromContext(ssl.get())) {
-            GenerateCertificateAndPrivateKey();
+        if (mldsa87)
+        {
+            GenerateMldsa87CertificateAndPrivateKey();
+        }
+        else
+        {
+            // Generate a X509 certificate and private key (unless PEM files are provided).
+            auto ssl = toolkit::SSL_Initor::Instance().getSSLCtx("", true);
+            if (!ssl || !ReadCertificateAndPrivateKeyFromContext(ssl.get())) {
+                GenerateCertificateAndPrivateKey();
+            }
         }
 
         // Create a global SSL_CTX.
@@ -142,6 +183,15 @@ namespace RTC
 
         // Generate certificate fingerprints.
         GenerateFingerprints();
+
+        std::string sha256;
+        for (auto& fingerprint : localFingerprints)
+        {
+            if (fingerprint.algorithm == FingerprintAlgorithm::SHA256)
+                sha256 = fingerprint.value;
+        }
+        InfoL << "DTLS certificate ready: " << (mldsa87 ? "ML-DSA-87" : "classic") << ", "
+              << toolkit::SSLUtil::getServerName(certificate) << ", sha-256 " << sha256;
     }
 
     DtlsTransport::DtlsEnvironment::~DtlsEnvironment()
@@ -162,7 +212,6 @@ namespace RTC
 
         int ret{ 0 };
         EC_KEY* ecKey{ nullptr };
-        X509_NAME* certName{ nullptr };
         std::string subject =
           std::string("mediasoup") + to_string(rand() % 999999 + 100000);
 
@@ -211,6 +260,38 @@ namespace RTC
         // The EC key now belongs to the private key, so don't clean it up separately.
         ecKey = nullptr;
 
+        if (!BuildSelfSignedCertificate(subject, EVP_sha1()))
+            goto error;
+
+        return;
+
+    error:
+
+        if (ecKey)
+            EC_KEY_free(ecKey);
+
+        if (privateKey)
+        {
+            EVP_PKEY_free(privateKey); // NOTE: This also frees the EC key.
+            privateKey = nullptr;
+        }
+
+        if (certificate)
+        {
+            X509_free(certificate);
+            certificate = nullptr;
+        }
+
+        MS_THROW_ERROR("DTLS certificate and private key generation failed");
+    }
+
+    // 两种证书共用的自签流程：用已有的 privateKey 建 v3、随机序列号、前后各 10 年、O=CN=subject 的自签证书。
+    // 失败时打出 OpenSSL 错误、释放并清空 certificate、返回 false；privateKey 归调用方处理。
+    // Self-signing shared by both certificates; on failure certificate is freed and nulled, privateKey is the caller's.
+    bool DtlsTransport::DtlsEnvironment::BuildSelfSignedCertificate(const std::string& subject, const EVP_MD* md)
+    {
+        X509_NAME* certName{ nullptr };
+
         // Create the X509 certificate.
         certificate = X509_new();
 
@@ -234,9 +315,7 @@ namespace RTC
         X509_gmtime_adj(X509_get_notAfter(certificate), 315360000);   // 10 years.
 
         // Set the public key for the certificate using the key.
-        ret = X509_set_pubkey(certificate, privateKey);
-
-        if (ret == 0)
+        if (X509_set_pubkey(certificate, privateKey) == 0)
         {
             LOG_OPENSSL_ERROR("X509_set_pubkey() failed");
 
@@ -244,11 +323,15 @@ namespace RTC
         }
 
         // Set certificate fields.
-        certName = X509_get_subject_name(certificate);
+        // OpenSSL 4.0 起 X509_get_subject_name() 返回 const X509_NAME*，不能再像原来那样
+        // 拿着它就地往证书的 subject 里加字段。改成自己建一个 name 填好再设进去：
+        // X509_set_subject_name / X509_set_issuer_name 都是拷贝，所以这个 name 归我们自己释放。
+        // 这个写法在 OpenSSL 3.x 和 4.x 上都成立，产出的证书和原来一样。
+        certName = X509_NAME_new();
 
         if (!certName)
         {
-            LOG_OPENSSL_ERROR("X509_get_subject_name() failed");
+            LOG_OPENSSL_ERROR("X509_NAME_new() failed");
 
             goto error;
         }
@@ -258,10 +341,15 @@ namespace RTC
         X509_NAME_add_entry_by_txt(
           certName, "CN", MBSTRING_ASC, reinterpret_cast<const uint8_t*>(subject.c_str()), -1, -1, 0);
 
-        // It is self-signed so set the issuer name to be the same as the subject.
-        ret = X509_set_issuer_name(certificate, certName);
+        if (X509_set_subject_name(certificate, certName) == 0)
+        {
+            LOG_OPENSSL_ERROR("X509_set_subject_name() failed");
 
-        if (ret == 0)
+            goto error;
+        }
+
+        // It is self-signed so set the issuer name to be the same as the subject.
+        if (X509_set_issuer_name(certificate, certName) == 0)
         {
             LOG_OPENSSL_ERROR("X509_set_issuer_name() failed");
 
@@ -269,29 +357,77 @@ namespace RTC
         }
 
         // Sign the certificate with its own private key.
-        ret = X509_sign(certificate, privateKey, EVP_sha1());
-
-        if (ret == 0)
+        if (X509_sign(certificate, privateKey, md) == 0)
         {
             LOG_OPENSSL_ERROR("X509_sign() failed");
 
             goto error;
         }
 
+        X509_NAME_free(certName);
+
+        return true;
+
+    error:
+
+        if (certName)
+            X509_NAME_free(certName);
+
+        if (certificate)
+        {
+            X509_free(certificate);
+            certificate = nullptr;
+        }
+
+        return false;
+    }
+
+    void DtlsTransport::DtlsEnvironment::GenerateMldsa87CertificateAndPrivateKey()
+    {
+        MS_TRACE();
+
+        // ML-DSA 证书只能用在 DTLS 1.3 上（1.2 的签名算法里没有它），所以要 OpenSSL 有 DTLS 1.3（4.1.0 起），
+        // 光有 ML-DSA（3.5 起）不够：3.5 的构建生成了也只会让带标志的会话全部失败，不如直接落回传统证书。
+        // An ML-DSA certificate only works over DTLS 1.3, which OpenSSL has from 4.1.0 (ML-DSA alone, from 3.5,
+        // is not enough: every flagged session would fail), so builds without DTLS 1.3 fall back to classic.
+#if defined(DTLS1_3_VERSION)
+        std::string subject =
+          std::string("mediasoup-mldsa87-") + to_string(rand() % 999999 + 100000);
+
+        privateKey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87");
+
+        if (!privateKey)
+        {
+            LOG_OPENSSL_ERROR("EVP_PKEY_Q_keygen(ML-DSA-87) failed");
+
+            goto error;
+        }
+
+        // ML-DSA 签的是整条消息、不另配摘要，md 必须传 NULL（传 EVP_sha1() 这类会直接失败）。
+        // ML-DSA signs the whole message without a separate digest, so md must be NULL.
+        if (!BuildSelfSignedCertificate(subject, nullptr))
+            goto error;
+
         return;
 
     error:
 
-        if (ecKey)
-            EC_KEY_free(ecKey);
-
         if (privateKey)
-            EVP_PKEY_free(privateKey); // NOTE: This also frees the EC key.
+        {
+            EVP_PKEY_free(privateKey);
+            privateKey = nullptr;
+        }
 
         if (certificate)
+        {
             X509_free(certificate);
+            certificate = nullptr;
+        }
 
-        MS_THROW_ERROR("DTLS certificate and private key generation failed");
+        MS_THROW_ERROR("DTLS ML-DSA-87 certificate generation failed");
+#else
+        MS_THROW_ERROR("an ML-DSA DTLS certificate needs DTLS 1.3 (OpenSSL >= 4.1.0), built against %s", OPENSSL_VERSION_TEXT);
+#endif
     }
 
     bool DtlsTransport::DtlsEnvironment::ReadCertificateAndPrivateKeyFromContext(SSL_CTX *ctx)
@@ -509,10 +645,20 @@ namespace RTC
 
     /* Instance methods. */
 
-    DtlsTransport::DtlsTransport(EventPoller::Ptr poller,Listener* listener) : poller(std::move(poller)), listener(listener)
+    void DtlsTransport::CreateCertificates()
+    {
+        DtlsEnvironment::Instance();
+        DtlsEnvironment::MldsaInstance();
+    }
+
+    DtlsTransport::DtlsTransport(EventPoller::Ptr poller, Listener* listener, bool preferMldsa87)
+      : poller(std::move(poller)), listener(listener)
     {
         MS_TRACE();
-        env = DtlsEnvironment::Instance().shared_from_this();
+        if (preferMldsa87)
+            env = DtlsEnvironment::MldsaInstance();
+        if (!env)
+            env = DtlsEnvironment::Instance().shared_from_this();
 
         /* Set SSL. */
 
@@ -889,6 +1035,9 @@ namespace RTC
                 break;
 
             case SSL_ERROR_SSL:
+                // 先记下原因再打日志：LOG_OPENSSL_ERROR 会清空错误队列。WebRtcTransport 的失败日志要带上它。
+                // Keep the reason before LOG_OPENSSL_ERROR drains the queue; the transport failure log uses it.
+                this->failureReason = PeekOpenSslError("SSL_ERROR_SSL");
                 LOG_OPENSSL_ERROR("SSL status: SSL_ERROR_SSL");
                 break;
 
@@ -904,6 +1053,7 @@ namespace RTC
                 break;
 
             case SSL_ERROR_SYSCALL:
+                this->failureReason = PeekOpenSslError("SSL_ERROR_SYSCALL");
                 LOG_OPENSSL_ERROR("SSL status: SSL_ERROR_SYSCALL");
                 break;
 
@@ -953,6 +1103,15 @@ namespace RTC
             else
             {
                 MS_WARN_TAG(dtls, "connection failed");
+
+                // close_notify during the handshake is not an OpenSSL error, so nothing above recorded a reason.
+                // Read the flag before Reset(): SSL_clear() resets it.
+                if (this->failureReason.empty())
+                {
+                    this->failureReason = (SSL_get_shutdown(this->ssl) & SSL_RECEIVED_SHUTDOWN) != 0
+                                            ? "the peer closed the connection (close_notify) during the handshake"
+                                            : "connection failed during the handshake";
+                }
 
                 Reset();
 
@@ -1043,6 +1202,7 @@ namespace RTC
             Reset();
 
             // Set state and notify the listener.
+            this->failureReason = "DTLS handshake timed out";
             this->state = DtlsState::FAILED;
             this->listener->OnDtlsTransportFailed(this);
 
@@ -1063,7 +1223,7 @@ namespace RTC
         {
             Reset();
 
-            // Set state and notify the listener.
+            // Set state and notify the listener (CheckRemoteFingerprint() recorded the reason).
             this->state = DtlsState::FAILED;
             this->listener->OnDtlsTransportFailed(this);
 
@@ -1088,6 +1248,7 @@ namespace RTC
         Reset();
 
         // Set state and notify the listener.
+        this->failureReason = "SRTP crypto suite not negotiated";
         this->state = DtlsState::FAILED;
         this->listener->OnDtlsTransportFailed(this);
 
@@ -1113,6 +1274,7 @@ namespace RTC
         if (!certificate)
         {
             MS_WARN_TAG(dtls, "no certificate was provided by the peer");
+            this->failureReason = "the peer sent no certificate";
 
             return false;
         }
@@ -1148,6 +1310,7 @@ namespace RTC
 
         if (ret == 0)
         {
+            this->failureReason = PeekOpenSslError("X509_digest() of the peer certificate failed");
             MS_ERROR("X509_digest() failed");
 
             X509_free(certificate);
@@ -1169,6 +1332,7 @@ namespace RTC
               "fingerprint in the remote certificate (%s) does not match the announced one (%s)",
               hexFingerprint,
               this->remoteFingerprint.value.c_str());
+            this->failureReason = "the peer certificate does not match the SDP fingerprint";
             X509_free(certificate);
             return false;
         }
@@ -1188,6 +1352,8 @@ namespace RTC
 
         if (ret != 1)
         {
+            // The fingerprint matched; only exporting the peer certificate failed.
+            this->failureReason = PeekOpenSslError("PEM_write_bio_X509() of the peer certificate failed");
             LOG_OPENSSL_ERROR("PEM_write_bio_X509() failed");
 
             X509_free(certificate);
@@ -1202,6 +1368,7 @@ namespace RTC
 
         if (!mem || !mem->data || mem->length == 0u)
         {
+            this->failureReason = PeekOpenSslError("BIO_get_mem_ptr() for the peer certificate failed");
             LOG_OPENSSL_ERROR("BIO_get_mem_ptr() failed");
 
             X509_free(certificate);
@@ -1443,7 +1610,23 @@ namespace RTC
         }
 
         ERR_clear_error();
-        DTLSv1_handle_timeout(this->ssl);
+
+        // -1 means OpenSSL gave up retransmitting (more than DTLS1_TMO_ALERT_COUNT timeouts, about 34 s with
+        // onSslDtlsTimer) and stopped its timer, so nothing would ever fail this transport otherwise. The
+        // "timeout too high" branch in SetTimeout() cannot catch it: onSslDtlsTimer caps the interval at 4 s.
+        if (DTLSv1_handle_timeout(this->ssl) < 0)
+        {
+            this->failureReason = PeekOpenSslError("DTLS handshake timed out");
+            LOG_OPENSSL_ERROR("DTLSv1_handle_timeout() failed");
+
+            Reset();
+
+            // Set state and notify the listener.
+            this->state = DtlsState::FAILED;
+            this->listener->OnDtlsTransportFailed(this);
+
+            return;
+        }
 
         // If required, send DTLS data.
         SendPendingOutgoingDtlsData();

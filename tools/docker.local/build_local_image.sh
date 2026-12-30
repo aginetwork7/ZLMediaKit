@@ -31,6 +31,13 @@ USE_DATA_LAYOUT="${USE_DATA_LAYOUT:-0}"
 
 LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${LOCAL_DIR}/../.." && pwd)"
+# OpenSSL version and checksum come from the production dockerfile only, so local builds cannot drift from it.
+OPENSSL_VERSION="$(sed -n 's/^ARG OPENSSL_VERSION=//p' "${ROOT_DIR}/dockerfile")"
+OPENSSL_SHA256="$(sed -n 's/^ARG OPENSSL_SHA256=//p' "${ROOT_DIR}/dockerfile")"
+if [[ -z "${OPENSSL_VERSION}" || -z "${OPENSSL_SHA256}" ]]; then
+  echo "Cannot read ARG OPENSSL_VERSION / OPENSSL_SHA256 from ${ROOT_DIR}/dockerfile"
+  exit 1
+fi
 LINUX_BUILD_DIR_REL="tools/docker.local/build.linux.${MODEL}"
 LOCAL_RELEASE_DIR_REL="tools/docker.local/release/linux/${MODEL}"
 TMP_CONTEXT="${LOCAL_DIR}/.docker-local-context-${MODEL}"
@@ -129,12 +136,16 @@ if ! "${DOCKER_BIN}" image inspect "${UBUNTU_IMAGE}" >/dev/null 2>&1; then
   exit 1
 fi
 
+# The image tag does not encode the OpenSSL version, so check the installed version: a cached image built
+# before an OpenSSL bump must be rebuilt, not reused.
 if ! "${DOCKER_BIN}" image inspect "${BUILD_IMAGE}" >/dev/null 2>&1 || \
-  ! "${DOCKER_BIN}" run --rm --entrypoint /bin/bash "${BUILD_IMAGE}" -lc 'cmake --version >/dev/null 2>&1 && make --version >/dev/null 2>&1 && g++ --version >/dev/null 2>&1 && python3-config --includes >/dev/null 2>&1 && test -f /usr/include/python3.12/Python.h && ping -V >/dev/null 2>&1 && netstat -h >/dev/null 2>&1'; then
-  echo "Build tools image missing or incomplete. Building: ${BUILD_IMAGE}"
+  ! "${DOCKER_BIN}" run --rm --env "OPENSSL_WANT=${OPENSSL_VERSION}" --entrypoint /bin/bash "${BUILD_IMAGE}" -lc 'cmake --version >/dev/null 2>&1 && make --version >/dev/null 2>&1 && g++ --version >/dev/null 2>&1 && python3-config --includes >/dev/null 2>&1 && test -f /usr/include/python3.12/Python.h && test -f /usr/local/openssl/lib/libssl.a && /usr/local/openssl/bin/openssl version | grep -qF "OpenSSL ${OPENSSL_WANT} " && ping -V >/dev/null 2>&1 && netstat -h >/dev/null 2>&1'; then
+  echo "Build tools image missing, incomplete or not on OpenSSL ${OPENSSL_VERSION}. Building: ${BUILD_IMAGE}"
   "${DOCKER_BIN}" build \
     --pull=false \
     --platform "${PLATFORM}" \
+    --build-arg "OPENSSL_VERSION=${OPENSSL_VERSION}" \
+    --build-arg "OPENSSL_SHA256=${OPENSSL_SHA256}" \
     -f "${LOCAL_DIR}/Dockerfile.buildtools" \
     -t "${BUILD_IMAGE}" \
     "${LOCAL_DIR}"
@@ -146,12 +157,15 @@ if [[ "${EUID}" -eq 0 ]]; then
 fi
 
 echo "[1/4] Build Linux binary in container via bind mount (${PLATFORM}, MODEL=${MODEL})..."
+# The build directory is bind-mounted and survives between runs. A CMakeCache.txt configured before the switch to
+# /usr/local/openssl keeps the distro OpenSSL paths (find_package results are cached), so drop it in that case, and
+# fail after configure if OpenSSL still resolves elsewhere, like the production dockerfile does.
 "${DOCKER_BIN}" run --rm \
   --platform "${PLATFORM}" \
   -v "${ROOT_DIR}:/workspace" \
   -w /workspace \
   "${BUILD_IMAGE}" \
-  /bin/bash -lc "set -euo pipefail; mkdir -p '/workspace/${LINUX_BUILD_DIR_REL}' '/workspace/${LOCAL_RELEASE_DIR_REL}' && cd '/workspace/${LINUX_BUILD_DIR_REL}' && cmake -DENABLE_PYTHON=true -DCMAKE_BUILD_TYPE='${MODEL}' -DENABLE_WEBRTC=true -DENABLE_FFMPEG=true -DENABLE_TESTS=false -DENABLE_API=false /workspace && make -j \$(nproc) && cp '/workspace/release/linux/${MODEL}/MediaServer' '/workspace/${LOCAL_RELEASE_DIR_REL}/MediaServer' && cp '/workspace/release/linux/${MODEL}/config.media.ini' '/workspace/${LOCAL_RELEASE_DIR_REL}/config.media.ini'"
+  /bin/bash -lc "set -euo pipefail; mkdir -p '/workspace/${LINUX_BUILD_DIR_REL}' '/workspace/${LOCAL_RELEASE_DIR_REL}' && cd '/workspace/${LINUX_BUILD_DIR_REL}' && if [ -f CMakeCache.txt ] && ! grep -q '^OPENSSL_SSL_LIBRARY:FILEPATH=/usr/local/openssl/' CMakeCache.txt; then echo 'CMake cache points at another OpenSSL, reconfiguring'; rm -rf CMakeCache.txt CMakeFiles; fi && cmake -DOPENSSL_ROOT_DIR=/usr/local/openssl -DOPENSSL_USE_STATIC_LIBS=TRUE -DENABLE_PYTHON=true -DCMAKE_BUILD_TYPE='${MODEL}' -DENABLE_WEBRTC=true -DENABLE_FFMPEG=true -DENABLE_TESTS=false -DENABLE_API=false /workspace && if ! grep -q '^OPENSSL_SSL_LIBRARY:FILEPATH=/usr/local/openssl/' CMakeCache.txt; then echo 'find_package(OpenSSL) did not pick /usr/local/openssl:' >&2; grep '^OPENSSL_' CMakeCache.txt >&2; exit 1; fi && make -j \$(nproc) && cp '/workspace/release/linux/${MODEL}/MediaServer' '/workspace/${LOCAL_RELEASE_DIR_REL}/MediaServer' && cp '/workspace/release/linux/${MODEL}/config.media.ini' '/workspace/${LOCAL_RELEASE_DIR_REL}/config.media.ini'"
 
 echo "[2/4] Collect required runtime artifacts..."
 mkdir -p "${TMP_CONTEXT}/release/linux/${MODEL}"

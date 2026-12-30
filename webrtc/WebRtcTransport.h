@@ -95,6 +95,14 @@ public:
     virtual void setLocalIp(std::string localIp) {}
     virtual void setPreferredTcp(bool flag) {}
     virtual void setSessionType(std::string sessionType) {}
+    // URL 参数 dtls_cert（D25），选这个会话的 DTLS 证书类型：mldsa87 = ML-DSA-87，空 = 传统证书。
+    // 必须在 onCreate 之后、getAnswerSdp / createOfferSdp 之前调：它会换掉 DtlsTransport，本地 SDP 里的指纹随之改变；
+    // answer 已经生成时只打日志、不换。不认识的值、或进程里没有 ML-DSA-87 证书时用传统证书，只打日志，不报错。
+    // The dtls_cert URL argument (D25) selects this session's DTLS certificate type: mldsa87 or empty (classic).
+    // Call after onCreate and before getAnswerSdp / createOfferSdp: it replaces the DtlsTransport and so the local
+    // SDP fingerprint; once an answer exists it only logs. Unknown values or a missing ML-DSA-87 certificate fall back
+    // to classic with a log, never an error.
+    virtual void setDtlsCertType(const std::string &cert_type) {}
 
     using onGatheringCandidateCB = std::function<void(const std::string& transport_identifier, const std::string& candidate, const std::string& ufrag, const std::string& pwd)>;
     virtual void gatheringCandidate(IceServerInfo::Ptr ice_server, onGatheringCandidateCB cb = nullptr) = 0;
@@ -173,6 +181,7 @@ public:
 
     const std::string& getIdentifier() const override;
     const std::string& deleteRandStr() const override;
+    void setDtlsCertType(const std::string &cert_type) override;
 
     void inputSockData(const char *buf, int len, const toolkit::SocketHelper::Ptr& socket, struct sockaddr *addr = nullptr, int addr_len = 0);
     void inputSockData(const char *buf, int len, const IceTransport::Pair::Ptr& pair = nullptr);
@@ -295,6 +304,8 @@ protected:
 
 private:
     void sendSockData(const char *buf, size_t len, const IceTransport::Pair::Ptr& pair = nullptr);
+    // "dtls_cert=<flag>, certificate <ML-DSA-87|classic>" for the DTLS failure and timeout logs
+    std::string dtlsCertForLog() const;
     void setRemoteDtlsFingerprint(SdpType type, const RtcSession &remote);
     void updateNetworkInfo(const IceTransport::Pair::Ptr &pair, bool force = false);
 
@@ -316,6 +327,9 @@ private:
     toolkit::EventPoller::Ptr _poller;
     uint64_t _create_time_ms = 0;
     DtlsTransport::Ptr  _dtls_transport;
+    // 请求的证书类型，只用于日志：空、mldsa87 或 (unknown)。落回时和实际用的证书不同，实际用的看 UsesMldsa87()
+    // Requested certificate type, for logs only: empty, mldsa87 or (unknown). May differ from the certificate in use
+    std::string _requested_dtls_cert_type;
     SrtpSession::Ptr _srtp_session_send;
     SrtpSession::Ptr _srtp_session_recv;
     toolkit::Ticker _ticker;

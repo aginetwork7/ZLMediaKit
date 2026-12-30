@@ -271,10 +271,16 @@ namespace RTC
             EC_KEY_free(ecKey);
 
         if (privateKey)
+        {
             EVP_PKEY_free(privateKey); // NOTE: This also frees the EC key.
+            privateKey = nullptr;
+        }
 
         if (certificate)
+        {
             X509_free(certificate);
+            certificate = nullptr;
+        }
 
         MS_THROW_ERROR("DTLS certificate and private key generation failed");
     }

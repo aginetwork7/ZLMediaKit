@@ -17,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_set>
 #include "Poller/EventPoller.h"
 
 namespace mediakit {
@@ -45,8 +44,7 @@ struct WebRtcMeteringState {
     // Counters of the last line written.
     uint64_t reported_send_bytes = 0;
     uint64_t reported_recv_bytes = 0;
-    // Set when the final line is taken (by onClosed, onDestroyed or stop); nothing is written for the
-    // connection after it.
+    // Set when the final line is taken (by onClosed or stop); nothing is written for the connection after it.
     bool finalized = false;
 };
 
@@ -112,6 +110,8 @@ private:
     uint64_t _day = 0;
     // Size of the open file; a failed write is truncated back to it.
     uint64_t _size = 0;
+    // No open() before this time, after one failed.
+    uint64_t _open_retry_ms = 0;
     uint64_t _last_error_ms = 0;
     size_t _suppressed_errors = 0;
 };
@@ -123,8 +123,7 @@ class WebRtcTransportImp;
 // whip_batch_publisher). Every other connection, such as a /index/api/webrtc or websocket player and
 // the connections ZLM opens itself as a client (WebRtcProxyPlayer, WebRtcProxyPusher), gets no line.
 // A line is written every metering.intervalSec seconds for each connection whose counters changed, and
-// a final line when the connection closes or the server exits normally. Only reads the existing
-// counters; the send and receive paths are untouched.
+// a final line when the connection closes or the server exits normally.
 class WebRtcMetering {
 public:
     static WebRtcMetering &Instance();
@@ -136,24 +135,17 @@ public:
     // after it returns. Called once on a normal exit (SIGINT/SIGTERM) before the connections are destroyed;
     // blocks until the lines are written.
     void stop();
-    // WebRtcTransportImp::onCreate: the connection is tracked until onDestroyed, so that stop() also
-    // reaches a connection whose last reference is being released.
-    void onCreated(WebRtcTransportImp &transport);
     // The connection is up: looks up its device now, so that a short session, or a viewer whose
     // publisher leaves first, keeps device_id.
     void onConnected(const std::shared_ptr<WebRtcTransportImp> &transport);
-    // The connection closed: queues its final line with the reason. Only the first of onClosed,
-    // onDestroyed and stop() takes the final line. Safe on any thread.
+    // The connection closed: queues its final line with the reason, unless stop() took it. Safe on any thread.
     void onClosed(WebRtcTransportImp &transport, const std::string &reason);
-    // WebRtcTransportImp::onDestory: queues the final line of a connection destroyed without onClosed,
-    // and stops tracking it.
-    void onDestroyed(WebRtcTransportImp &transport);
 
 private:
     WebRtcMetering() = default;
     uint64_t onTick();
-    // Takes the final line of the connection and queues it on _poller. Called with _mtx held.
-    void finalize(WebRtcTransportImp &transport, const std::string &reason);
+    // Writes a line now. Called on _poller only.
+    bool write(const WebRtcMeteringRecord &record);
 
 private:
     std::atomic<bool> _started { false };
@@ -163,11 +155,8 @@ private:
     // Used on _poller only.
     std::unique_ptr<MeteringLogWriter> _writer;
     uint64_t _cleanup_day = UINT64_MAX;
-    // Guards _transports and the step from _stopped to queuing a final line on _poller.
+    // Guards the step from checking _stopped to queuing a final line on _poller.
     std::mutex _mtx;
-    // Every WebRtcTransportImp between onCreated and onDestroyed. A transport is removed in its onDestory,
-    // before it is deleted, so the pointers are valid while _mtx is held.
-    std::unordered_set<WebRtcTransportImp *> _transports;
 };
 
 } // namespace mediakit

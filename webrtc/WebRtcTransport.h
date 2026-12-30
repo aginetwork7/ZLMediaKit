@@ -549,11 +549,10 @@ struct WhipPublisherRef {
 // Key of a played app/stream in the map of getWhipPublishersByMedia.
 std::string getWebRtcMediaKey(const std::string &app, const std::string &stream);
 
-// Maps each app/stream fed by a WHIP publisher among transports to that publisher: a batch publisher
-// feeds the sources bound to its session (played as app/<sourceId>), a single-stream publisher its own
-// stream. When two publishers feed the same app/stream, the first in transports wins. Callers drop shut
-// down transports first. A WHEP player of such a stream belongs to the publisher;
-// /index/api/getWebRtcConnectionList and the traffic metering both use this.
+// Maps each app/stream fed by a live (not shut down) WHIP publisher among transports to that publisher: a
+// batch publisher feeds the sources bound to its session (played as app/<sourceId>), a single-stream
+// publisher its own stream. When two publishers feed the same app/stream, the first in transports wins. A
+// WHEP player of such a stream belongs to the publisher.
 std::unordered_map<std::string, WhipPublisherRef> getWhipPublishersByMedia(const std::vector<WebRtcTransportImp::Ptr> &transports);
 
 }// namespace mediakit

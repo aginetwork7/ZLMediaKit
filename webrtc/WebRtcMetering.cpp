@@ -54,6 +54,9 @@ static onceToken token([]() {
 static constexpr uint64_t kDayMS = 24 * 3600 * 1000ULL;
 // A failing write (such as on a full disk) is logged at most once a minute.
 static constexpr uint64_t kErrorLogIntervalMS = 60 * 1000;
+// A file that cannot be opened is tried again after this long, not for every line: File::create_path logs
+// each failure itself.
+static constexpr uint64_t kOpenRetryMS = 1000;
 static constexpr char kFilePrefix[] = "metering-";
 static constexpr char kFileSuffix[] = ".log";
 
@@ -198,7 +201,11 @@ bool MeteringLogWriter::write(const std::string &line, uint64_t now_ms) {
     auto day = now_ms / kDayMS;
     if (_fd < 0 || day != _day) {
         close();
+        if (now_ms < _open_retry_ms) {
+            return false;
+        }
         if (!open(day)) {
+            _open_retry_ms = now_ms + kOpenRetryMS;
             return false;
         }
     }
@@ -380,15 +387,7 @@ static ConnectionInfo getConnectionInfo(WebRtcTransportImp &transport) {
     return info;
 }
 
-// Publishers of the live (not shut down) transports, for findDevice.
-static unordered_map<string, WhipPublisherRef> getLivePublishers(vector<WebRtcTransportImp::Ptr> transports) {
-    transports.erase(std::remove_if(transports.begin(), transports.end(), [](const WebRtcTransportImp::Ptr &transport) {
-        return transport->isShutdown();
-    }), transports.end());
-    return getWhipPublishersByMedia(transports);
-}
-
-// Device of a viewer that plays app/stream, from the publishers of getLivePublishers.
+// Device of a viewer that plays app/stream, from getWhipPublishersByMedia.
 static bool findDevice(const unordered_map<string, WhipPublisherRef> &publishers, const WebRtcMeteringRecord &record,
                        string &device_id, string &source_id) {
     auto it = publishers.find(getWebRtcMediaKey(record.app, record.stream));
@@ -413,8 +412,37 @@ static void attribute(WebRtcMeteringState &state, const ConnectionInfo &info, co
     }
 }
 
+// Fills in the device and the counters. Called with state.mtx held.
+static void fillRecord(WebRtcMeteringRecord &record, const WebRtcMeteringState &state, const WebRtcTransportImp &transport) {
+    record.device_id = state.device_id;
+    record.source_id = state.source_id;
+    record.send_bytes = transport.getSendTotalBytes();
+    record.recv_bytes = transport.getRecvTotalBytes();
+}
+
+// Takes the final line of the connection into info.record. Returns false when there is none to write: the
+// connection is not metered, its final line was taken before, or it never carried a byte.
+static bool takeFinal(WebRtcTransportImp &transport, const unordered_map<string, WhipPublisherRef> &publishers, const string &reason,
+                      ConnectionInfo &info) {
+    info = getConnectionInfo(transport);
+    if (!info.metered()) {
+        return false;
+    }
+    auto &state = transport.getMeteringState();
+    lock_guard<mutex> lck(state.mtx);
+    if (state.finalized) {
+        return false;
+    }
+    state.finalized = true;
+    attribute(state, info, publishers);
+    fillRecord(info.record, state, transport);
+    info.record.final = true;
+    info.record.reason = reason;
+    return info.record.send_bytes || info.record.recv_bytes;
+}
+
 WebRtcMetering &WebRtcMetering::Instance() {
-    // Never destroyed: a transport destroyed while the process exits still calls onDestroyed.
+    // Never destroyed: a transport shut down while the process exits still calls onClosed.
     static auto s_instance = new WebRtcMetering();
     return *s_instance;
 }
@@ -443,7 +471,6 @@ uint64_t WebRtcMetering::onTick() {
     GET_CONFIG(bool, enable, Metering::kEnable);
     GET_CONFIG(uint32_t, interval_sec, Metering::kIntervalSec);
     GET_CONFIG(uint32_t, retention_days, Metering::kRetentionDays);
-    GET_CONFIG(string, media_server_id, General::kMediaServerId);
     uint64_t next_ms = std::max(interval_sec, 1u) * 1000ULL;
     if (!enable) {
         return next_ms;
@@ -459,7 +486,7 @@ uint64_t WebRtcMetering::onTick() {
 
         auto transports = WebRtcTransportManager::Instance().getItems();
         // Built with no metering lock held, the same way as /index/api/getWebRtcConnectionList.
-        auto publishers = getLivePublishers(transports);
+        auto publishers = getWhipPublishersByMedia(transports);
         for (auto &transport : transports) {
             if (transport->isShutdown()) {
                 // Its final line was queued when it closed.
@@ -477,10 +504,7 @@ uint64_t WebRtcMetering::onTick() {
                     continue;
                 }
                 attribute(state, info, publishers);
-                record.device_id = state.device_id;
-                record.source_id = state.source_id;
-                record.send_bytes = transport->getSendTotalBytes();
-                record.recv_bytes = transport->getRecvTotalBytes();
+                fillRecord(record, state, *transport);
                 if (record.send_bytes == state.reported_send_bytes && record.recv_bytes == state.reported_recv_bytes) {
                     continue;
                 }
@@ -488,7 +512,7 @@ uint64_t WebRtcMetering::onTick() {
             // Only this poller writes reported_*; a failed line is retried at the next tick. A final line
             // taken meanwhile is written after this one: it is queued on this poller, or written by stop()
             // on it.
-            if (_writer->write(record.toJson(media_server_id, now_ms), now_ms)) {
+            if (write(record)) {
                 lock_guard<mutex> lck(state.mtx);
                 state.reported_send_bytes = record.send_bytes;
                 state.reported_recv_bytes = record.recv_bytes;
@@ -505,13 +529,12 @@ void WebRtcMetering::stop() {
         return;
     }
     GET_CONFIG(bool, enable, Metering::kEnable);
-    GET_CONFIG(string, media_server_id, General::kMediaServerId);
-    // Taken before _mtx: the last reference to a transport may be dropped with this list, and its
-    // onDestory then takes _mtx.
-    unordered_map<string, WhipPublisherRef> publishers;
+    vector<WebRtcTransportImp::Ptr> transports;
     if (enable) {
-        publishers = getLivePublishers(WebRtcTransportManager::Instance().getItems());
+        transports = WebRtcTransportManager::Instance().getItems();
     }
+    // Built with no metering lock held, as in onTick.
+    auto publishers = getWhipPublishersByMedia(transports);
 
     vector<WebRtcMeteringRecord> records;
     {
@@ -519,58 +542,24 @@ void WebRtcMetering::stop() {
         if (_stopped) {
             return;
         }
-        // From now on onClosed and onDestroyed queue nothing and the periodic task writes nothing.
+        // From now on onClosed queues nothing and the periodic task writes nothing.
         _stopped = true;
-        if (!enable) {
-            return;
-        }
-        // _transports also holds a transport whose last reference is gone but whose onDestory still waits
-        // for _mtx; it is not deleted before that.
-        for (auto transport : _transports) {
-            auto info = getConnectionInfo(*transport);
-            if (!info.metered()) {
-                continue;
+        for (auto &transport : transports) {
+            ConnectionInfo info;
+            if (takeFinal(*transport, publishers, kReasonServerShutdown, info)) {
+                records.emplace_back(std::move(info.record));
             }
-            auto &record = info.record;
-            auto &state = transport->getMeteringState();
-            lock_guard<mutex> state_lck(state.mtx);
-            if (state.finalized) {
-                // Its final line is already queued on _poller.
-                continue;
-            }
-            state.finalized = true;
-            attribute(state, info, publishers);
-            record.device_id = state.device_id;
-            record.source_id = state.source_id;
-            record.send_bytes = transport->getSendTotalBytes();
-            record.recv_bytes = transport->getRecvTotalBytes();
-            if (!record.send_bytes && !record.recv_bytes) {
-                // Never carried a byte: nothing to bill, and no line was written for it.
-                continue;
-            }
-            record.final = true;
-            record.reason = kReasonServerShutdown;
-            records.emplace_back(std::move(record));
         }
     }
 
-    // Every final line queued by onClosed or onDestroyed was queued with _mtx held, before _stopped was set,
-    // so it runs on _poller before this task; a periodic tick in progress finishes first as well.
+    // Every final line queued by onClosed was queued with _mtx held, before _stopped was set, so it runs
+    // on _poller before this task; a periodic tick in progress finishes first as well.
     _poller->sync([&]() {
-        auto now_ms = _writer->now();
         for (auto &record : records) {
-            _writer->write(record.toJson(media_server_id, now_ms), now_ms);
+            write(record);
         }
     });
     InfoL << "webrtc metering stopped, final lines written on shutdown: " << records.size();
-}
-
-void WebRtcMetering::onCreated(WebRtcTransportImp &transport) {
-    if (!_started) {
-        return;
-    }
-    lock_guard<mutex> lck(_mtx);
-    _transports.emplace(&transport);
 }
 
 void WebRtcMetering::onConnected(const std::shared_ptr<WebRtcTransportImp> &transport) {
@@ -588,7 +577,7 @@ void WebRtcMetering::onConnected(const std::shared_ptr<WebRtcTransportImp> &tran
             return;
         }
         auto info = getConnectionInfo(*transport);
-        auto publishers = getLivePublishers(WebRtcTransportManager::Instance().getItems());
+        auto publishers = getWhipPublishersByMedia(WebRtcTransportManager::Instance().getItems());
         lock_guard<mutex> lck(transport->getMeteringState().mtx);
         attribute(transport->getMeteringState(), info, publishers);
     }, false);
@@ -599,71 +588,33 @@ void WebRtcMetering::onClosed(WebRtcTransportImp &transport, const std::string &
         return;
     }
     lock_guard<mutex> lck(_mtx);
-    finalize(transport, reason);
-}
-
-void WebRtcMetering::onDestroyed(WebRtcTransportImp &transport) {
-    if (!_started) {
-        return;
-    }
-    lock_guard<mutex> lck(_mtx);
-    // Removed before the transport is deleted; stop() no longer reaches it.
-    _transports.erase(&transport);
-    finalize(transport, "destroyed");
-}
-
-void WebRtcMetering::finalize(WebRtcTransportImp &transport, const std::string &reason) {
     if (_stopped) {
         // stop() took the final line of every metered connection, and nothing is written after it. Checked
         // before anything else: this also runs while the process exits.
         return;
     }
     GET_CONFIG(bool, enable, Metering::kEnable);
-    if (!enable) {
-        return;
-    }
-    auto info = getConnectionInfo(transport);
-    if (!info.metered()) {
+    ConnectionInfo info;
+    if (!enable || !takeFinal(transport, {}, reason, info)) {
         return;
     }
     auto &record = info.record;
-    bool find_device = false;
-    {
-        auto &state = transport.getMeteringState();
-        lock_guard<mutex> lck(state.mtx);
-        if (state.finalized) {
-            return;
-        }
-        state.finalized = true;
-        record.device_id = state.device_id;
-        record.source_id = state.source_id;
-        record.send_bytes = transport.getSendTotalBytes();
-        record.recv_bytes = transport.getRecvTotalBytes();
-        // A publisher's device is its own stream; a viewer not found yet is looked up once more below.
-        if (!state.attributed) {
-            if (info.publisher) {
-                record.device_id = record.stream;
-            }
-            find_device = info.viewer;
-        }
-    }
-    if (!record.send_bytes && !record.recv_bytes) {
-        // Never carried a byte: nothing to bill, and no line was written for it.
-        return;
-    }
-    record.final = true;
-    record.reason = reason;
+    auto find_device = info.viewer && record.device_id.empty();
     // Written on the metering poller after any periodic line of the same connection, without blocking the
     // connection's thread on the file or on the publisher lookup. Queued with _mtx held, so stop() runs
     // after it.
     _poller->async([this, record, find_device]() mutable {
         if (find_device) {
-            findDevice(getLivePublishers(WebRtcTransportManager::Instance().getItems()), record, record.device_id, record.source_id);
+            findDevice(getWhipPublishersByMedia(WebRtcTransportManager::Instance().getItems()), record, record.device_id, record.source_id);
         }
-        GET_CONFIG(string, media_server_id, General::kMediaServerId);
-        auto now_ms = _writer->now();
-        _writer->write(record.toJson(media_server_id, now_ms), now_ms);
+        write(record);
     }, false);
+}
+
+bool WebRtcMetering::write(const WebRtcMeteringRecord &record) {
+    GET_CONFIG(string, media_server_id, General::kMediaServerId);
+    auto now_ms = _writer->now();
+    return _writer->write(record.toJson(media_server_id, now_ms), now_ms);
 }
 
 } // namespace mediakit

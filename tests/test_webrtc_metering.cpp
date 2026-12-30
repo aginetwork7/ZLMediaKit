@@ -174,7 +174,10 @@ static void testWriteError() {
     File::saveFile("x", dir + "blocked");
     MeteringLogWriter writer(dir + "blocked/metering/");
     EXPECT(!writer.write("{\"n\":1}", kNow));
-    EXPECT(!writer.write("{\"n\":2}", kNow));
+    // Not tried again within a second, even though it would work now.
+    File::delete_file(dir + "blocked");
+    EXPECT(!writer.write("{\"n\":2}", kNow + 999));
+    EXPECT(writer.write("{\"n\":3}", kNow + 1000));
     File::delete_file(dir, true);
 }
 

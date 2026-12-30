@@ -2300,7 +2300,6 @@ void installWebApi() {
             return left->getIdentifier() < right->getIdentifier();
         });
 
-        // The traffic metering attributes WHEP players to their publisher the same way.
         auto whip_parent_by_media = getWhipPublishersByMedia(transports);
 
         unordered_map<string, Json::UInt64> viewer_count_by_parent;

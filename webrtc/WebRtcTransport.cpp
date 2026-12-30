@@ -869,8 +869,6 @@ void WebRtcTransport::sendRtcpPacket(const char *buf, int len, bool flush, void 
 void WebRtcTransportImp::onCreate() {
     WebRtcTransport::onCreate();
     registerSelf();
-    // Tracked by the traffic metering until onDestory, so that a normal exit can write its final line.
-    WebRtcMetering::Instance().onCreated(*this);
 
     weak_ptr<WebRtcTransportImp> weak_self = static_pointer_cast<WebRtcTransportImp>(shared_from_this());
     GET_CONFIG(float, timeoutSec, Rtc::kTimeOutSec);
@@ -909,8 +907,6 @@ WebRtcTransportImp::~WebRtcTransportImp() {
 }
 
 void WebRtcTransportImp::onDestory() {
-    // The final metering line is written by onShutdown; this covers a connection destroyed without it.
-    WebRtcMetering::Instance().onDestroyed(*this);
     WebRtcTransport::onDestory();
     unregisterSelf();
 }
@@ -1913,7 +1909,7 @@ std::string getWebRtcMediaKey(const std::string &app, const std::string &stream)
 std::unordered_map<std::string, WhipPublisherRef> getWhipPublishersByMedia(const std::vector<WebRtcTransportImp::Ptr> &transports) {
     std::unordered_map<std::string, WhipPublisherRef> publishers;
     for (const auto &transport : transports) {
-        if (!transport->isWhipPublisher()) {
+        if (!transport->isWhipPublisher() || transport->isShutdown()) {
             continue;
         }
         if (auto batch = dynamic_pointer_cast<MultiSourceWebRtcPusher>(transport)) {

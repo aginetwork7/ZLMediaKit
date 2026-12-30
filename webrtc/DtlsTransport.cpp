@@ -212,7 +212,6 @@ namespace RTC
 
         int ret{ 0 };
         EC_KEY* ecKey{ nullptr };
-        X509_NAME* certName{ nullptr };
         std::string subject =
           std::string("mediasoup") + to_string(rand() % 999999 + 100000);
 
@@ -261,6 +260,32 @@ namespace RTC
         // The EC key now belongs to the private key, so don't clean it up separately.
         ecKey = nullptr;
 
+        if (!BuildSelfSignedCertificate(subject, EVP_sha1()))
+            goto error;
+
+        return;
+
+    error:
+
+        if (ecKey)
+            EC_KEY_free(ecKey);
+
+        if (privateKey)
+            EVP_PKEY_free(privateKey); // NOTE: This also frees the EC key.
+
+        if (certificate)
+            X509_free(certificate);
+
+        MS_THROW_ERROR("DTLS certificate and private key generation failed");
+    }
+
+    // 两种证书共用的自签流程：用已有的 privateKey 建 v3、随机序列号、前后各 10 年、O=CN=subject 的自签证书。
+    // 失败时打出 OpenSSL 错误、释放并清空 certificate、返回 false；privateKey 归调用方处理。
+    // Self-signing shared by both certificates; on failure certificate is freed and nulled, privateKey is the caller's.
+    bool DtlsTransport::DtlsEnvironment::BuildSelfSignedCertificate(const std::string& subject, const EVP_MD* md)
+    {
+        X509_NAME* certName{ nullptr };
+
         // Create the X509 certificate.
         certificate = X509_new();
 
@@ -284,9 +309,7 @@ namespace RTC
         X509_gmtime_adj(X509_get_notAfter(certificate), 315360000);   // 10 years.
 
         // Set the public key for the certificate using the key.
-        ret = X509_set_pubkey(certificate, privateKey);
-
-        if (ret == 0)
+        if (X509_set_pubkey(certificate, privateKey) == 0)
         {
             LOG_OPENSSL_ERROR("X509_set_pubkey() failed");
 
@@ -312,9 +335,7 @@ namespace RTC
         X509_NAME_add_entry_by_txt(
           certName, "CN", MBSTRING_ASC, reinterpret_cast<const uint8_t*>(subject.c_str()), -1, -1, 0);
 
-        ret = X509_set_subject_name(certificate, certName);
-
-        if (ret == 0)
+        if (X509_set_subject_name(certificate, certName) == 0)
         {
             LOG_OPENSSL_ERROR("X509_set_subject_name() failed");
 
@@ -322,9 +343,7 @@ namespace RTC
         }
 
         // It is self-signed so set the issuer name to be the same as the subject.
-        ret = X509_set_issuer_name(certificate, certName);
-
-        if (ret == 0)
+        if (X509_set_issuer_name(certificate, certName) == 0)
         {
             LOG_OPENSSL_ERROR("X509_set_issuer_name() failed");
 
@@ -332,9 +351,7 @@ namespace RTC
         }
 
         // Sign the certificate with its own private key.
-        ret = X509_sign(certificate, privateKey, EVP_sha1());
-
-        if (ret == 0)
+        if (X509_sign(certificate, privateKey, md) == 0)
         {
             LOG_OPENSSL_ERROR("X509_sign() failed");
 
@@ -343,23 +360,20 @@ namespace RTC
 
         X509_NAME_free(certName);
 
-        return;
+        return true;
 
     error:
 
         if (certName)
             X509_NAME_free(certName);
 
-        if (ecKey)
-            EC_KEY_free(ecKey);
-
-        if (privateKey)
-            EVP_PKEY_free(privateKey); // NOTE: This also frees the EC key.
-
         if (certificate)
+        {
             X509_free(certificate);
+            certificate = nullptr;
+        }
 
-        MS_THROW_ERROR("DTLS certificate and private key generation failed");
+        return false;
     }
 
     void DtlsTransport::DtlsEnvironment::GenerateMldsa87CertificateAndPrivateKey()
@@ -371,7 +385,6 @@ namespace RTC
         // An ML-DSA certificate only works over DTLS 1.3, which OpenSSL has from 4.1.0 (ML-DSA alone, from 3.5,
         // is not enough: every flagged session would fail), so builds without DTLS 1.3 fall back to classic.
 #if defined(DTLS1_3_VERSION)
-        X509_NAME* certName{ nullptr };
         std::string subject =
           std::string("mediasoup-mldsa87-") + to_string(rand() % 999999 + 100000);
 
@@ -384,68 +397,14 @@ namespace RTC
             goto error;
         }
 
-        certificate = X509_new();
-
-        if (!certificate)
-        {
-            LOG_OPENSSL_ERROR("X509_new() failed");
-
-            goto error;
-        }
-
-        // Same shape as GenerateCertificateAndPrivateKey(): v3, random serial, +-10 years, self-signed.
-        X509_set_version(certificate, 2);
-        ASN1_INTEGER_set(
-          X509_get_serialNumber(certificate),
-          static_cast<uint64_t>(rand() % 999999 + 100000));
-        X509_gmtime_adj(X509_get_notBefore(certificate), -315360000); // -10 years.
-        X509_gmtime_adj(X509_get_notAfter(certificate), 315360000);   // 10 years.
-
-        if (X509_set_pubkey(certificate, privateKey) == 0)
-        {
-            LOG_OPENSSL_ERROR("X509_set_pubkey() failed");
-
-            goto error;
-        }
-
-        certName = X509_NAME_new();
-
-        if (!certName)
-        {
-            LOG_OPENSSL_ERROR("X509_NAME_new() failed");
-
-            goto error;
-        }
-
-        X509_NAME_add_entry_by_txt(
-          certName, "O", MBSTRING_ASC, reinterpret_cast<const uint8_t*>(subject.c_str()), -1, -1, 0);
-        X509_NAME_add_entry_by_txt(
-          certName, "CN", MBSTRING_ASC, reinterpret_cast<const uint8_t*>(subject.c_str()), -1, -1, 0);
-
-        if (X509_set_subject_name(certificate, certName) == 0 || X509_set_issuer_name(certificate, certName) == 0)
-        {
-            LOG_OPENSSL_ERROR("X509_set_subject_name() / X509_set_issuer_name() failed");
-
-            goto error;
-        }
-
         // ML-DSA 签的是整条消息、不另配摘要，md 必须传 NULL（传 EVP_sha1() 这类会直接失败）。
         // ML-DSA signs the whole message without a separate digest, so md must be NULL.
-        if (X509_sign(certificate, privateKey, nullptr) == 0)
-        {
-            LOG_OPENSSL_ERROR("X509_sign(ML-DSA-87) failed");
-
+        if (!BuildSelfSignedCertificate(subject, nullptr))
             goto error;
-        }
-
-        X509_NAME_free(certName);
 
         return;
 
     error:
-
-        if (certName)
-            X509_NAME_free(certName);
 
         if (privateKey)
         {

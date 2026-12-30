@@ -92,6 +92,7 @@ namespace RTC
             explicit DtlsEnvironment(bool mldsa87 = false);
             void GenerateCertificateAndPrivateKey();
             void GenerateMldsa87CertificateAndPrivateKey();
+            bool BuildSelfSignedCertificate(const std::string& subject, const EVP_MD* md);
             bool ReadCertificateAndPrivateKeyFromContext(SSL_CTX *ctx);
             void CreateSslCtx();
             void GenerateFingerprints();

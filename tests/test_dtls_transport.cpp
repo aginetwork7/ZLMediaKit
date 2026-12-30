@@ -159,10 +159,11 @@ static string nameEntry(const X509_NAME *name, int nid) {
     return string(reinterpret_cast<const char *>(ASN1_STRING_get0_data(data)));
 }
 
-// The self-signed profile GenerateCertificateAndPrivateKey and GenerateMldsa87CertificateAndPrivateKey both
-// build with their own copy of the same steps, read back from the PEM the peer received, so the two copies cannot
-// drift apart unnoticed: v3, nonzero serial, O == CN == <prefix><digits>, issuer == subject, valid 10 years
-// either side of creation, signed by its own key with the given algorithm.
+// The self-signed profile both certificates get from DtlsEnvironment::BuildSelfSignedCertificate, read back from
+// the PEM the peer received: v3, nonzero serial, a subject of exactly O then CN, both <prefix><digits>,
+// issuer == subject, valid 10 years either side of creation, no extensions, signed by its own key with the given
+// algorithm. The same assertions held on the two hand-written copies the helper replaced, so a change to the
+// shared helper (or a generator that stops using it) that alters any of these fields fails here.
 static void expectSelfSignedProfile(const string &name, const string &pem, const string &cn_prefix, int sig_nid) {
     BIO *bio = BIO_new_mem_buf(pem.data(), (int)pem.size());
     X509 *cert = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
@@ -179,10 +180,17 @@ static void expectSelfSignedProfile(const string &name, const string &pem, const
     expect(name + ": CN is the prefix and a number", cn_str.compare(0, cn_prefix.size(), cn_prefix) == 0 && !suffix.empty()
            && suffix.find_first_not_of("0123456789") == string::npos, cn_str);
     expect(name + ": O equals CN", cn_str == o, o);
+    const X509_NAME *subject = X509_get_subject_name(cert);
+    int entries = X509_NAME_entry_count(subject);
+    expect(name + ": subject is exactly O then CN", entries == 2
+           && OBJ_obj2nid(X509_NAME_ENTRY_get_object(X509_NAME_get_entry(subject, 0))) == NID_organizationName
+           && OBJ_obj2nid(X509_NAME_ENTRY_get_object(X509_NAME_get_entry(subject, 1))) == NID_commonName,
+           to_string(entries) + " entries");
     expect(name + ": self-issued", X509_NAME_cmp(X509_get_subject_name(cert), X509_get_issuer_name(cert)) == 0);
     int days = 0, secs = 0;
     ASN1_TIME_diff(&days, &secs, X509_get0_notBefore(cert), X509_get0_notAfter(cert));
     expect(name + ": valid for 20 years", days == 7300, to_string(days) + " days");
+    expect(name + ": no extensions", X509_get_ext_count(cert) == 0, to_string(X509_get_ext_count(cert)) + " extensions");
     EVP_PKEY *key = X509_get0_pubkey(cert);
     expect(name + ": signed by its own key", key && X509_verify(cert, key) == 1);
     int nid = X509_get_signature_nid(cert);
